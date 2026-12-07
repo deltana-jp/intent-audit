@@ -53,7 +53,11 @@ jobs:
           set -euo pipefail
           git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE_SHA"
           git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "$HEAD_SHA"
-          node ./bin/intent-audit.mjs \
+          RUNNER_DIR=$(mktemp -d)
+          trap 'rm -rf "$RUNNER_DIR"' EXIT
+          git archive "$BASE_SHA" bin src package.json | tar -x -C "$RUNNER_DIR"
+          node "$RUNNER_DIR/bin/intent-audit.mjs" \
+            --repo "$PWD" \
             --gh-pr "$PR_NUMBER" \
             --runner api \
             --provider anthropic \
