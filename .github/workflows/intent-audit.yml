@@ -1,7 +1,7 @@
 name: intent-audit
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, synchronize, reopened, edited]
 
 permissions:
@@ -15,6 +15,7 @@ concurrency:
 
 jobs:
   audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
       - name: Check API key
@@ -23,7 +24,7 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
           if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
-            echo "ANTHROPIC_API_KEY is not set; skipping intent-audit (e.g. fork PR)."
+            echo "ANTHROPIC_API_KEY is not set; skipping intent-audit."
             echo "available=false" >> "$GITHUB_OUTPUT"
           else
             echo "available=true" >> "$GITHUB_OUTPUT"
@@ -53,14 +54,27 @@ jobs:
         run: |
           set -euo pipefail
           git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE_SHA"
-          git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "$HEAD_SHA" || git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
-          node ./bin/intent-audit.mjs \
-            "${BASE_SHA}...${HEAD_SHA}" \
-            --gh-pr "$PR_NUMBER" \
-            --runner api \
-            --provider anthropic \
-            --resolve-issues \
-            --out /tmp/intent-audit.md
+          if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$HEAD_SHA" || git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+          fi
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const fs = require("node:fs");
+            const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+            const pr = event.pull_request;
+            const range = `${process.env.BASE_SHA}...${process.env.HEAD_SHA}`;
+            const args = [
+              "./bin/intent-audit.mjs",
+              range,
+              `--pr-title=${pr.title ?? ""}`,
+              `--pr-body=${pr.body ?? ""}`,
+              "--runner", "api",
+              "--provider", "anthropic",
+              "--resolve-issues",
+              "--out", "/tmp/intent-audit.md",
+            ];
+            execFileSync(process.execPath, args, { stdio: "inherit" });
+          '
 
       - name: Post or update PR comment
         if: steps.key.outputs.available == 'true'
@@ -73,6 +87,11 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
+          LIVE_RANGE=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '"\(.base.sha)...\(.head.sha)"')
+          if [ "$LIVE_RANGE" != "${BASE_SHA}...${HEAD_SHA}" ]; then
+            echo "PR range changed (${BASE_SHA}...${HEAD_SHA} -> ${LIVE_RANGE}); skipping stale comment update."
+            exit 0
+          fi
           node -e '
             const fs = require("node:fs");
             const marker = "<!-- intent-audit -->";
