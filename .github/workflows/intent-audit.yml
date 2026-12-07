@@ -60,14 +60,29 @@ jobs:
           node -e '
             const { execFileSync } = require("node:child_process");
             const fs = require("node:fs");
+            const fitBytes = (value, maxBytes) => {
+              const text = value ?? "";
+              if (Buffer.byteLength(text) <= maxBytes) return text;
+              const suffix = "\n...(truncated to fit CLI argument limit)";
+              const limit = maxBytes - Buffer.byteLength(suffix);
+              let out = "";
+              let bytes = 0;
+              for (const ch of text) {
+                const len = Buffer.byteLength(ch);
+                if (bytes + len > limit) break;
+                out += ch;
+                bytes += len;
+              }
+              return out + suffix;
+            };
             const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
             const pr = event.pull_request;
             const range = `${process.env.BASE_SHA}...${process.env.HEAD_SHA}`;
             const args = [
               "./bin/intent-audit.mjs",
               range,
-              `--pr-title=${pr.title ?? ""}`,
-              `--pr-body=${pr.body ?? ""}`,
+              `--pr-title=${fitBytes(pr.title, 16384)}`,
+              `--pr-body=${fitBytes(pr.body, 65536)}`,
               "--runner", "api",
               "--provider", "anthropic",
               "--resolve-issues",
@@ -87,15 +102,25 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          LIVE_RANGE=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '"\(.base.sha)...\(.head.sha)"')
-          if [ "$LIVE_RANGE" != "${BASE_SHA}...${HEAD_SHA}" ]; then
-            echo "PR range changed (${BASE_SHA}...${HEAD_SHA} -> ${LIVE_RANGE}); skipping stale comment update."
+          LIVE_PR=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '"\(.base.sha) \(.head.sha)"')
+          read -r LIVE_BASE LIVE_HEAD <<< "$LIVE_PR"
+          if [ "$LIVE_HEAD" != "$HEAD_SHA" ]; then
+            echo "PR head changed (${HEAD_SHA} -> ${LIVE_HEAD}); skipping stale comment update."
             exit 0
           fi
-          node -e '
+          AUDITED_MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          if [ "$LIVE_BASE" != "$BASE_SHA" ]; then
+            git cat-file -e "${LIVE_BASE}^{commit}" 2>/dev/null || git fetch --no-tags origin "$LIVE_BASE"
+            LIVE_MERGE_BASE=$(git merge-base "$LIVE_BASE" "$HEAD_SHA")
+            if [ "$LIVE_MERGE_BASE" != "$AUDITED_MERGE_BASE" ]; then
+              echo "PR merge-base changed (${AUDITED_MERGE_BASE} -> ${LIVE_MERGE_BASE}); skipping stale comment update."
+              exit 0
+            fi
+          fi
+          AUDITED_MERGE_BASE="$AUDITED_MERGE_BASE" node -e '
             const fs = require("node:fs");
             const marker = "<!-- intent-audit -->";
-            const range = `${process.env.BASE_SHA.slice(0, 7)}...${process.env.HEAD_SHA.slice(0, 7)}`;
+            const range = `${process.env.AUDITED_MERGE_BASE.slice(0, 7)}..${process.env.HEAD_SHA.slice(0, 7)}`;
             const header = `${marker}\n## intent-audit\n\n_Audited \`${range}\` ([workflow run](${process.env.RUN_URL}))_\n\n`;
             const raw = fs.readFileSync("/tmp/intent-audit.md", "utf8").trim();
             const chars = Array.from(raw);
