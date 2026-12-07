@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { basename } from 'node:path';
+import { basename, relative, resolve, sep } from 'node:path';
 import { diffGradle, diffManifest, diffPackageManifest, diffStringResources, diffWorkflow } from './contracts.mjs';
 import {
   blameFileTopCommits, blameRange, diffFile, diffNameStatus, diffNumstat,
@@ -13,6 +13,13 @@ const contractKeys = {
 };
 const sourceFile = /\.(?:[cm]?[jt]sx?|kt|kts|java|groovy|scala|xml|aidl|swift|m|mm|h|hpp|c|cc|cpp|cs|go|rs|py|rb|php|sh|bash|sql|vue|svelte|css|scss|html|dart|lua)$/i;
 const rulesPath = '.intent-audit.md';
+const ruleNames = new Set(['AGENTS.md', 'CLAUDE.md']);
+const importantDocumentNames = new Set([...ruleNames, 'README.md', 'SPEC.md']);
+
+function isImportantDocument(path) {
+  const name = basename(path);
+  return importantDocumentNames.has(name) || /privacy/i.test(name);
+}
 
 function classify(path) {
   const name = basename(path);
@@ -72,8 +79,25 @@ function recordBlame(failures, path, blame) {
   }
 }
 
+function blamedHunks(repo, base, file, diff, blameFailures) {
+  const basePath = file.old_path ?? file.path;
+  let oldIsBlob;
+  return parseHunks(diff).map(({ header, removed, added, oldStart, oldCount }) => {
+    if (oldCount && oldIsBlob === undefined) {
+      oldIsBlob = !/^Subproject commit [a-f0-9]+(?:-dirty)?$/.test(removed[0]) ||
+        showFile(repo, base, basePath) !== null;
+    }
+    return {
+      header, removed, added,
+      original_commits: oldCount && oldIsBlob
+        ? recordBlame(blameFailures, basePath, () => blameRange(repo, base, basePath, oldStart, oldCount))
+        : [],
+    };
+  });
+}
+
 function codeChange(repo, base, file, diff, binary, blameFailures) {
-  const { status, path, old_path: oldPath } = file;
+  const { status, path } = file;
   if (status === 'D') {
     const contents = binary ? null : showFile(repo, base, path);
     const lines = fileLines(contents);
@@ -88,19 +112,7 @@ function codeChange(repo, base, file, diff, binary, blameFailures) {
     };
   }
 
-  let oldIsBlob;
-  const hunks = parseHunks(diff).map(({ header, removed, added, oldStart, oldCount }) => {
-    if (oldCount && oldIsBlob === undefined) {
-      oldIsBlob = !/^Subproject commit [a-f0-9]+(?:-dirty)?$/.test(removed[0]) ||
-        showFile(repo, base, oldPath ?? path) !== null;
-    }
-    return {
-      header, removed, added,
-      original_commits: oldCount && oldIsBlob
-        ? recordBlame(blameFailures, oldPath ?? path, () => blameRange(repo, base, oldPath ?? path, oldStart, oldCount))
-        : [],
-    };
-  });
+  const hunks = blamedHunks(repo, base, file, diff, blameFailures);
   return {
     change: { ...file, hunks },
     hints: reflectionHints(hunks.flatMap(({ removed, added }) => [...removed, ...added])),
@@ -222,10 +234,10 @@ function limitChanges(data, maxBytes) {
   if (jsonBytes(data) > maxBytes) blind.budget_exceeded = true;
 }
 
-function fileExcerpt(file, diff, stats) {
+function fileExcerpt(file, diff, stats, blamed) {
   const { added, removed, binary } = stats;
   const excerpt = { ...file, added_lines: added, removed_lines: removed };
-  if (!binary) excerpt.hunks = parseHunks(diff).map(({ header, added, removed }) => ({ header, added, removed }));
+  if (!binary) excerpt.hunks = blamed ?? parseHunks(diff).map(({ header, added, removed }) => ({ header, added, removed }));
   return excerpt;
 }
 
@@ -236,6 +248,11 @@ export function extractAuditData({ repo, range, claim, prTitle, prBody, rulesFil
   const { base, head, diffExpr } = resolveRange(root, range);
   const files = diffNameStatus(root, diffExpr);
   const stats = diffNumstat(root, diffExpr);
+  const explicitRulesPath = rulesFile === undefined ? undefined : relative(root, resolve(rulesFile)).split(sep).join('/');
+  const modifiedRuleFiles = [...new Set(files.flatMap(({ path, old_path: oldPath }) =>
+    [path, oldPath].filter(candidate => candidate !== undefined &&
+      (candidate === rulesPath || candidate === explicitRulesPath || ruleNames.has(basename(candidate)))),
+  ))];
   const data = {
     repo: root,
     range,
@@ -258,7 +275,7 @@ export function extractAuditData({ repo, range, claim, prTitle, prBody, rulesFil
     },
     blind_spots: {
       binary_files: [], renamed_files: [], truncated_files: [], di_or_reflection_hints: [], large_diff: false,
-      blame_failures: [], rules_modified: files.some(file => file.path === rulesPath || file.old_path === rulesPath),
+      blame_failures: [], rules_modified: modifiedRuleFiles.length > 0, modified_rule_files: modifiedRuleFiles,
     },
   };
   const { summary, contracts, code_changes: codeChanges, test_changes: tests, blind_spots: blind } = data;
@@ -288,10 +305,17 @@ export function extractAuditData({ repo, range, claim, prTitle, prBody, rulesFil
       tests.diff_excerpts.push(fileExcerpt(file, diff, stat));
       tests.added_lines += added;
       tests.removed_lines += removed;
-      if (oldKind === 'test_code') tests.tests_deleted_or_modified.push(oldPath ?? path);
+      const testDisabledInAdded = diff && /^\+.*(?:@Ignore\b|@Disabled\b|\.skip\s*\(|\b(?:xit|xtest|xdescribe)\s*\()/m.test(diff);
+      if (oldKind === 'test_code' && (status === 'D' || newKind !== 'test_code' || binary || removed > 0 || testDisabledInAdded)) {
+        tests.tests_deleted_or_modified.push(oldPath ?? path);
+      }
     }
 
-    if (otherKind) data.other_files.push({ ...fileExcerpt(file, diff, stat), kind: otherKind });
+    if (otherKind) {
+      const blame = removed > 0 && (isImportantDocument(path) || isImportantDocument(oldPath ?? path));
+      const hunks = blame ? blamedHunks(root, base, file, diff, blind.blame_failures) : undefined;
+      data.other_files.push({ ...fileExcerpt(file, diff, stat, hunks), kind: otherKind });
+    }
 
     for (const contractKind of contractKinds) {
       if (binary) continue;

@@ -42,6 +42,7 @@ test('extracts structured contracts, removed intent, test revisions and blind sp
   write('src/tab\tfile.js', 'export function tab() {}\n');
   write('src/test/kotlin/FeatureTest.kt', 'assertEquals("offline", open())\n');
   write('tests/obsolete.test.mjs', 'assert.ok(true)\n');
+  write('tests/append.test.mjs', 'assert.ok(existingTest())\n');
   write('app/src/main/res/values-ja/strings.xml', '<resources><string name="label">旧</string></resources>\n');
   write('package.json', '{"version":"1","scripts":{"test":"node --test"}}\n');
   write('.github/workflows/ci.yaml', 'run: npm test\n');
@@ -59,6 +60,7 @@ test('extracts structured contracts, removed intent, test revisions and blind sp
   write('src/tab\tfile.js', 'export function tab() { return 2; }\n');
   write('src/test/kotlin/FeatureTest.kt', 'assertEquals("online", open())\n');
   write('tests/new.test.mjs', 'assert.ok(newTest())\n');
+  write('tests/append.test.mjs', 'assert.ok(existingTest())\nassert.ok(addedTest())\n');
   write('app/src/main/res/values-ja/strings.xml', '<resources><string name="label">新</string></resources>\n');
   write('package.json', '{"version":"2","scripts":{"test":"node --test"}}\n');
   write('.github/workflows/ci.yaml', 'run: npm ci\nrun: npm test\n');
@@ -78,10 +80,10 @@ test('extracts structured contracts, removed intent, test revisions and blind sp
   assert.equal(data.project_rules, null);
   assert.deepEqual(data.summary, {
     files_by_kind: {
-      manifest: 0, gradle: 0, strings: 1, package_manifest: 1, workflow: 1, main_code: 6, test_code: 3,
+      manifest: 0, gradle: 0, strings: 1, package_manifest: 1, workflow: 1, main_code: 6, test_code: 4,
       docs: 1, other: 1,
     },
-    total_files: 14, total_added_lines: 10, total_removed_lines: 13,
+    total_files: 15, total_added_lines: 11, total_removed_lines: 13,
   });
   assert.deepEqual(data.contracts.strings[0].changes, [
     { name: 'label', status: 'changed', old: '旧', new: '新' },
@@ -109,13 +111,14 @@ test('extracts structured contracts, removed intent, test revisions and blind sp
   assert.equal(changes.get('src/empty.js').line_count, 0);
   const { diff_excerpts: testExcerpts, ...testSummary } = data.test_changes;
   assert.deepEqual(testSummary, {
-    files: ['src/test/kotlin/FeatureTest.kt', 'tests/new.test.mjs', 'tests/obsolete.test.mjs'],
-    added_lines: 2, removed_lines: 2,
+    files: ['src/test/kotlin/FeatureTest.kt', 'tests/append.test.mjs', 'tests/new.test.mjs', 'tests/obsolete.test.mjs'],
+    added_lines: 3, removed_lines: 2,
     tests_deleted_or_modified: ['src/test/kotlin/FeatureTest.kt', 'tests/obsolete.test.mjs'],
     zero_test_changes: false,
   });
   assert.deepEqual(testExcerpts.map(({ path, status, hunks }) => [path, status, hunks[0].removed, hunks[0].added]), [
     ['src/test/kotlin/FeatureTest.kt', 'M', ['assertEquals("offline", open())'], ['assertEquals("online", open())']],
+    ['tests/append.test.mjs', 'M', [], ['assert.ok(addedTest())']],
     ['tests/new.test.mjs', 'A', [], ['assert.ok(newTest())']],
     ['tests/obsolete.test.mjs', 'D', ['assert.ok(true)'], []],
   ]);
@@ -132,6 +135,7 @@ test('extracts structured contracts, removed intent, test revisions and blind sp
     large_diff: false,
     blame_failures: [],
     rules_modified: false,
+    modified_rule_files: [],
   });
 });
 
@@ -161,6 +165,20 @@ test('three-dot ranges use the merge base and renamed hunks blame the original p
   assert.equal(threeDot.code_changes[0].old_path, oldPath);
   assert.deepEqual(threeDot.code_changes[0].hunks[0].original_commits.map(item => item.sha), [fork]);
   assert.equal(threeDot.test_changes.zero_test_changes, true);
+});
+
+test('flags an empty test deletion while leaving a pure test rename unflagged', t => {
+  const { repo, write, commit } = setup(t);
+  write('tests/empty.js', '');
+  write('tests/old.js', 'assert.ok(true)\n');
+  commit('Before');
+  rmSync(join(repo, 'tests/empty.js'));
+  renameSync(join(repo, 'tests/old.js'), join(repo, 'tests/new.js'));
+  commit('After');
+  const { test_changes: tests } = extractAuditData({ repo, range: 'HEAD~1..HEAD' });
+  assert.deepEqual(tests.files, ['tests/empty.js', 'tests/new.js']);
+  assert.equal(tests.removed_lines, 0);
+  assert.deepEqual(tests.tests_deleted_or_modified, ['tests/empty.js']);
 });
 
 test('contract entries keep unparsed changes at the correct line offsets in real Git diffs', t => {
@@ -272,18 +290,92 @@ test('reads rules from the resolved merge base and reports rules changed in the 
   assert.equal(data.resolved_base, base);
   assert.equal(data.project_rules, '基'.repeat(4000));
   assert.equal(data.blind_spots.rules_modified, true);
+  assert.deepEqual(data.blind_spots.modified_rule_files, ['.intent-audit.md']);
   assert.deepEqual(data.other_files[0].hunks[0].added, ['PR rules']);
   const explicit = extractAuditData({ ...args, rulesFile: join(repo, '.intent-audit.md') });
   assert.equal(explicit.project_rules, 'Worktree rules');
   assert.equal(explicit.blind_spots.rules_modified, true);
 });
 
+test('detects nested rule files by exact name and recognizes a custom rules path', t => {
+  const { repo, write, commit } = setup(t);
+  write('config/policy.txt', 'Original rules\n');
+  write('src/AGENTS.md', 'Rules for src\n');
+  write('src/old/CLAUDE.md', 'Rules for old location\n');
+  write('src/agents.md', 'Lowercase name\n');
+  commit('Set project rules');
+  write('config/policy.txt', 'Custom rules\n');
+  write('src/agents.md', 'Changed lowercase name\n');
+  commit('Change custom rules');
+  const custom = { repo, range: 'HEAD~1..HEAD' };
+  const withoutRules = extractAuditData(custom);
+  assert.equal(withoutRules.blind_spots.rules_modified, false);
+  assert.deepEqual(withoutRules.blind_spots.modified_rule_files, []);
+  const withRules = extractAuditData({ ...custom, rulesFile: join(repo, 'config/policy.txt') });
+  assert.equal(withRules.blind_spots.rules_modified, true);
+  assert.deepEqual(withRules.blind_spots.modified_rule_files, ['config/policy.txt']);
+
+  write('src/AGENTS.md', 'Updated rules for src\n');
+  mkdirSync(join(repo, 'src/new'));
+  renameSync(join(repo, 'src/old/CLAUDE.md'), join(repo, 'src/new/CLAUDE.md'));
+  commit('Change nested rules');
+  const nested = extractAuditData({ repo, range: 'HEAD~1..HEAD' });
+  assert.equal(nested.blind_spots.rules_modified, true);
+  assert.deepEqual(nested.blind_spots.modified_rule_files, ['src/AGENTS.md', 'src/new/CLAUDE.md', 'src/old/CLAUDE.md']);
+});
+
+test('blames important document hunks against the resolved base and truncates them within budget', t => {
+  const { repo, write, git, commit } = setup(t);
+  const modified = ['docs/AGENTS.md', 'CLAUDE.md', 'README.md', 'doc/SPEC.md'];
+  const removed = 'legal/Privacy-Policy.txt';
+  const renamed = 'manual/README.md';
+  const moved = 'manual/getting-started.md';
+  const retainedLines = Array.from({ length: 8 }, (_, index) => `Stable line ${index}`).join('\n');
+  for (const path of [...modified, 'docs/notes.md']) write(path, 'Old promise\n');
+  write(removed, `Deleted promise ${'規'.repeat(1000)}\n`);
+  write(renamed, `Old promise\n${retainedLines}\n`);
+  const fork = commit('Establish the written promises');
+  git('branch', 'feature');
+  write('README.md', 'Promise from main\n');
+  commit('Change main documentation');
+  git('switch', 'feature');
+  for (const path of [...modified, 'docs/notes.md']) write(path, 'Revised promise\n');
+  rmSync(join(repo, removed));
+  renameSync(join(repo, renamed), join(repo, moved));
+  write(moved, `Revised promise\n${retainedLines}\n`);
+  commit('Change feature documentation');
+  const args = { repo, range: 'main...feature' };
+  const full = extractAuditData(args);
+  assert.equal(full.resolved_base, fork);
+  const documents = new Map(full.other_files.map(file => [file.path, file]));
+  for (const path of [...modified, removed, moved]) {
+    assert.deepEqual(documents.get(path).hunks[0].original_commits, [
+      { sha: fork, date: '2024-03-02', summary: 'Establish the written promises' },
+    ], path);
+  }
+  assert.equal(documents.get(moved).old_path, renamed);
+  assert.equal(documents.get(removed).status, 'D');
+  assert.deepEqual(documents.get(removed).hunks[0].added, []);
+  assert.equal(documents.get('docs/notes.md').hunks[0].original_commits, undefined);
+
+  const budget = 3000;
+  const clipped = extractAuditData({ ...args, maxJsonBytes: budget });
+  assert.ok(Buffer.byteLength(JSON.stringify(clipped)) <= budget);
+  assert.deepEqual(clipped.blind_spots.truncated_files, [removed]);
+  assert.deepEqual(clipped.other_files.find(file => file.path === removed), {
+    path: removed, status: 'D', kind: 'other', added_lines: 0, removed_lines: 1,
+  });
+  assert.deepEqual(clipped.other_files.find(file => file.path === 'README.md'), documents.get('README.md'));
+});
+
 test('blame failures are recorded for modified and deleted files while other Git evidence is retained', t => {
   const { repo, write, commit } = setup(t);
   for (const path of ['deleted.js', 'modified.js', 'ok.js']) write(path, 'function old() {}\n');
+  write('docs/SPEC.md', 'Original specification\n');
   const base = commit('Before');
   rmSync(join(repo, 'deleted.js'));
   for (const path of ['modified.js', 'ok.js']) write(path, 'function updated() {}\n');
+  write('docs/SPEC.md', 'Updated specification\n');
   commit('After');
 
   const path = process.env.PATH;
@@ -319,11 +411,15 @@ test('blame failures are recorded for modified and deleted files while other Git
   const data = extractAuditData({ repo, range: 'HEAD~1..HEAD' });
   assert.deepEqual(data.blind_spots.blame_failures, [
     { path: 'deleted.js', reason: 'git blame: blame fixture failure for deleted.js' },
+    { path: 'docs/SPEC.md', reason: 'git blame: blame fixture failure for docs/SPEC.md' },
     { path: 'modified.js', reason: 'git blame: blame fixture failure for modified.js' },
   ]);
   const [deleted, modified, ok] = data.code_changes;
   assert.deepEqual(deleted.original_commits, []);
   assert.deepEqual(modified.hunks[0].original_commits, []);
+  assert.deepEqual(data.other_files[0].hunks[0], {
+    header: '@@ -1 +1 @@', removed: ['Original specification'], added: ['Updated specification'], original_commits: [],
+  });
   assert.deepEqual(ok.hunks[0].original_commits.map(({ sha }) => sha), [base]);
   assert.deepEqual(data.claimed_intent.commit_subjects, ['After']);
 });

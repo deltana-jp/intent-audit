@@ -18,6 +18,38 @@ export function repositoryRoot(repo) {
   return git(repo, 'rev-parse', '--show-toplevel').replace(/\r?\n$/, '');
 }
 
+export function pullRequest(repo, number) {
+  let output;
+  try {
+    output = execFileSync('gh', ['pr', 'view', String(number), '--json', 'title,body,baseRefOid,headRefOid'], {
+      cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      throw new Error('--gh-pr requires GitHub CLI (gh) on PATH', { cause: error });
+    }
+    if (error.status === 4) {
+      throw new Error('--gh-pr requires GitHub CLI authentication; run gh auth login', { cause: error });
+    }
+    const detail = error.stderr?.trim().split('\n')[0] || error.message.split('\n')[0];
+    throw new Error(`gh pr view ${number}: ${detail}`, { cause: error });
+  }
+
+  const metadata = JSON.parse(output);
+  const { title, body, baseRefOid, headRefOid } = metadata;
+  const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+  const range = oid.test(baseRefOid) && oid.test(headRefOid) ? `${baseRefOid}...${headRefOid}` : undefined;
+  return { title, body, range };
+}
+
+function resolveCommit(repo, ref) {
+  try {
+    return git(repo, 'rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`).trim();
+  } catch (error) {
+    throw new Error(`cannot resolve commit ${ref} locally; check the ref or fetch the relevant branch`, { cause: error });
+  }
+}
+
 export function resolveRange(repo, rangeSpec) {
   const match = /^(.+?)(\.{2,3})(.+)$/.exec(rangeSpec);
   if (!match || match[1].endsWith('.') || match[3].startsWith('.')) {
@@ -25,8 +57,8 @@ export function resolveRange(repo, rangeSpec) {
   }
 
   const [, baseRef, operator, headRef] = match;
-  let base = git(repo, 'rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`).trim();
-  const head = git(repo, 'rev-parse', '--verify', '--end-of-options', `${headRef}^{commit}`).trim();
+  let base = resolveCommit(repo, baseRef);
+  const head = resolveCommit(repo, headRef);
   if (operator === '...') base = git(repo, 'merge-base', base, head).trim();
   return { base, head, diffExpr: `${base}..${head}` };
 }

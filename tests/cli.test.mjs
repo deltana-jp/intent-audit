@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
@@ -37,12 +39,17 @@ test('CLI prints help without consulting a repository and reports invalid input'
   assert.equal(help.status, 0);
   assert.match(help.stdout, /Usage: intent-audit \[range\]/);
   assert.match(help.stdout, /Use base\.\.\.head \(three dots\) when comparing a PR/);
+  assert.match(help.stdout, /--gh-pr <number>/);
   for (const [args, message] of [
     [['--runner', 'invalid'], /unknown runner/],
     [['--provider', 'invalid'], /unknown provider/],
     [['--claim'], /argument missing/i],
     [['--max-json-bytes', '0'], /positive integer/],
     [['--max-json-bytes', '1e3'], /positive integer/],
+    [['--gh-pr', '0'], /--gh-pr must be a positive integer/],
+    [['--gh-pr=-1'], /--gh-pr must be a positive integer/],
+    [['--gh-pr', '1.5'], /--gh-pr must be a positive integer/],
+    [['--gh-pr', '9007199254740992'], /--gh-pr must be a positive integer/],
     [['HEAD', 'HEAD'], /at most one range/],
     [['--repo', '/no-such-repo', '--runner', 'json'], /git rev-parse/],
   ]) {
@@ -78,12 +85,102 @@ test('CLI reads claims and rules, writes JSON, and produces the fixed Japanese p
     '### ⚠️ テスト・確認の死角',
     '### 💬 確認質問',
   ]);
-  assert.match(prompt.stdout, /JSON からは断定不可/);
-  assert.match(prompt.stdout, /通常のコードスタイルレビューやリファクタリング提案は禁止/);
-  const embedded = JSON.parse(prompt.stdout.split('監査 JSON\n')[1]);
+  const [instructions, json] = prompt.stdout.split('監査 JSON\n');
+  assert.match(instructions, /30秒.*25〜40行/);
+  assert.match(instructions, /申告どおりの変化\*\*\n.*1〜3行の箇条書き/);
+  assert.match(instructions, /申告にない変化・見落としやすい点\*\*\n.*意思決定、仕様、約束、削除、.*矛盾.*original_commits がある場合に限り、SHA と要約を1行/);
+  assert.match(instructions, /pr_title、pr_body、claim、project_rules が null.*original_commits がない.*blind_spots の空項目.*書かない/);
+  assert.match(instructions, /「特になし」の1行/);
+  assert.match(instructions, /最大3問、各1〜2文/);
+  assert.match(instructions, /通常のコードスタイルレビューやリファクタリング提案は禁止/);
+  const embedded = JSON.parse(json);
   assert.equal(embedded.range, 'HEAD~1..HEAD');
   assert.equal(embedded.code_changes[0].hunks[0].original_commits[0].summary, 'Save old value');
   assert.equal(run(['HEAD', '--runner', 'json'], { cwd: repo }).status, 1);
+});
+
+test('CLI uses GitHub PR metadata and a three-dot range unless explicitly overridden', t => {
+  const repo = setup(t);
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const base = git('rev-parse', 'main');
+  const fork = git('rev-parse', 'main~1');
+  git('switch', '-c', 'feature', fork);
+  writeFileSync(join(repo, 'feature.js'), 'export const feature = true;\n');
+  git('add', 'feature.js');
+  git('commit', '-m', 'Add feature');
+  const head = git('rev-parse', 'HEAD');
+
+  const realGit = process.env.PATH.split(delimiter).map(dir => join(dir, 'git')).find(candidate => {
+    try {
+      accessSync(candidate, constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  assert.ok(realGit);
+  const dir = join(repo, 'cli-stubs');
+  mkdirSync(dir);
+  symlinkSync(realGit, join(dir, 'git'));
+  const metadata = { title: 'Feature PR', body: 'Feature description\nSecond line', baseRefOid: base, headRefOid: head };
+  const args = ['--gh-pr', '42', '--repo', repo, '--runner', 'json'];
+  const env = { ...process.env, PATH: dir, AUDIT_TEST_PR: JSON.stringify(metadata) };
+  const missingGh = run(args, { env });
+  assert.equal(missingGh.status, 1);
+  assert.equal(missingGh.stdout, '');
+  assert.match(missingGh.stderr, /^intent-audit: --gh-pr requires GitHub CLI \(gh\) on PATH\n$/);
+
+  writeFileSync(join(dir, 'gh'), `#!${process.execPath}
+    const assert = require('node:assert/strict');
+    const { writeSync } = require('node:fs');
+    assert.equal(process.cwd(), ${JSON.stringify(repo)});
+    assert.deepEqual(process.argv.slice(2), ['pr', 'view', '42', '--json', 'title,body,baseRefOid,headRefOid']);
+    if (process.env.AUDIT_TEST_GH_UNAUTHENTICATED) {
+      writeSync(2, 'GitHub CLI is not authenticated\\nRun gh auth login\\n');
+      process.exitCode = 4;
+    } else {
+      writeSync(1, process.env.AUDIT_TEST_PR);
+    }
+  `, { mode: 0o755 });
+  const result = run(args, { env });
+  assert.equal(result.status, 0, result.stderr);
+  const data = JSON.parse(result.stdout);
+  assert.equal(data.range, `${base}...${head}`);
+  assert.equal(data.resolved_base, fork);
+  assert.equal(data.resolved_head, head);
+  assert.deepEqual(data.code_changes.map(file => file.path), ['feature.js']);
+  assert.deepEqual(data.claimed_intent, {
+    claim: null, pr_title: metadata.title, pr_body: metadata.body, commit_subjects: ['Add feature'],
+  });
+  for (const [flag, field, otherField, otherValue] of [
+    ['--pr-title', 'pr_title', 'pr_body', metadata.body],
+    ['--pr-body', 'pr_body', 'pr_title', metadata.title],
+  ]) {
+    const overridden = run([...args, `${flag}=`], { env });
+    assert.equal(overridden.status, 0, overridden.stderr);
+    const { claimed_intent: intent } = JSON.parse(overridden.stdout);
+    assert.equal(intent[field], '');
+    assert.equal(intent[otherField], otherValue);
+  }
+  const missingCommit = '1'.repeat(40);
+  const missingRefEnv = { ...env, AUDIT_TEST_PR: JSON.stringify({ ...metadata, headRefOid: missingCommit }) };
+  const explicitRange = run(['main~1..main', ...args], { env: missingRefEnv });
+  assert.equal(explicitRange.status, 0, explicitRange.stderr);
+  const explicit = JSON.parse(explicitRange.stdout);
+  assert.equal(explicit.range, 'main~1..main');
+  assert.equal(explicit.resolved_head, base);
+  assert.equal(explicit.claimed_intent.pr_title, metadata.title);
+
+  for (const [failureEnv, message] of [
+    [missingRefEnv, /cannot resolve commit 1{40} locally.*fetch/],
+    [{ ...env, AUDIT_TEST_GH_UNAUTHENTICATED: '1' }, /GitHub CLI authentication.*gh auth login/],
+  ]) {
+    const failed = run(args, { env: failureEnv });
+    assert.equal(failed.status, 1);
+    assert.equal(failed.stdout, '');
+    assert.match(failed.stderr, message);
+    assert.equal(failed.stderr.trim().split('\n').length, 1);
+  }
 });
 
 test('CLI pipes the prompt to Claude and Codex with the requested arguments', t => {
