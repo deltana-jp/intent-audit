@@ -1,0 +1,156 @@
+name: intent-audit
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: write
+
+concurrency:
+  group: intent-audit-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check API key
+        id: key
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
+            echo "ANTHROPIC_API_KEY is not set; skipping intent-audit."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout base commit
+        if: steps.key.outputs.available == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        if: steps.key.outputs.available == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run intent-audit
+        if: steps.key.outputs.available == 'true'
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE_SHA"
+          if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "$HEAD_SHA" || git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+          fi
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const fs = require("node:fs");
+            const fitJsonBytes = (value, maxBytes) => {
+              const text = value ?? "";
+              if (Buffer.byteLength(JSON.stringify(text)) <= maxBytes) return text;
+              const suffix = "\n...(truncated to preserve diff budget)";
+              const suffixBytes = Buffer.byteLength(JSON.stringify(suffix)) - 2;
+              const limit = maxBytes - suffixBytes;
+              let out = "";
+              let bytes = 2;
+              for (const ch of text) {
+                const len = Buffer.byteLength(JSON.stringify(ch)) - 2;
+                if (bytes + len > limit) break;
+                out += ch;
+                bytes += len;
+              }
+              return out + suffix;
+            };
+            const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8"));
+            const pr = event.pull_request;
+            const range = `${process.env.BASE_SHA}...${process.env.HEAD_SHA}`;
+            const args = [
+              "./bin/intent-audit.mjs",
+              range,
+              `--pr-title=${fitJsonBytes(pr.title, 1000)}`,
+              `--pr-body=${fitJsonBytes(pr.body, 8000)}`,
+              "--runner", "api",
+              "--provider", "anthropic",
+              "--resolve-issues",
+              "--out", "/tmp/intent-audit.md",
+            ];
+            execFileSync(process.execPath, args, { stdio: "inherit" });
+          '
+
+      - name: Post or update PR comment
+        if: steps.key.outputs.available == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${REPO}/pulls/${PR_NUMBER}" > /tmp/intent-audit-live-pr.json
+          LIVE_BASE=$(node -e '
+            const fs = require("node:fs");
+            const live = JSON.parse(fs.readFileSync("/tmp/intent-audit-live-pr.json", "utf8"));
+            const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8")).pull_request;
+            if (live.head.sha !== process.env.HEAD_SHA) {
+              console.error(`PR head changed (${process.env.HEAD_SHA} -> ${live.head.sha}); skipping stale comment update.`);
+              process.exit(10);
+            }
+            if ((live.title ?? "") !== (event.title ?? "") || (live.body ?? "") !== (event.body ?? "")) {
+              console.error("PR title or body changed since this run started; skipping stale comment update.");
+              process.exit(10);
+            }
+            process.stdout.write(live.base.sha);
+          ') || {
+            STATUS=$?
+            [ "$STATUS" -eq 10 ] && exit 0
+            exit "$STATUS"
+          }
+          AUDITED_MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
+          if [ "$LIVE_BASE" != "$BASE_SHA" ]; then
+            git cat-file -e "${LIVE_BASE}^{commit}" 2>/dev/null || git fetch --no-tags origin "$LIVE_BASE"
+            LIVE_MERGE_BASE=$(git merge-base "$LIVE_BASE" "$HEAD_SHA")
+            if [ "$LIVE_MERGE_BASE" != "$AUDITED_MERGE_BASE" ]; then
+              echo "PR merge-base changed (${AUDITED_MERGE_BASE} -> ${LIVE_MERGE_BASE}); skipping stale comment update."
+              exit 0
+            fi
+          fi
+          AUDITED_MERGE_BASE="$AUDITED_MERGE_BASE" node -e '
+            const fs = require("node:fs");
+            const marker = "<!-- intent-audit -->";
+            const range = `${process.env.AUDITED_MERGE_BASE.slice(0, 7)}..${process.env.HEAD_SHA.slice(0, 7)}`;
+            const header = `${marker}\n## intent-audit\n\n_Audited \`${range}\` ([workflow run](${process.env.RUN_URL}))_\n\n`;
+            const raw = fs.readFileSync("/tmp/intent-audit.md", "utf8").trim();
+            const chars = Array.from(raw);
+            const limit = 60000;
+            const body = chars.length > limit
+              ? chars.slice(0, limit).join("") + "\n\n...(GitHub コメント上限のため省略)"
+              : raw;
+            fs.writeFileSync("/tmp/intent-audit-comment.md", `${header}${body}\n`);
+          '
+          COMMENT_IDS=$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- intent-audit -->"))) | .id')
+          COMMENT_ID=$(printf '%s\n' "$COMMENT_IDS" | head -n 1)
+          if [ -n "$COMMENT_ID" ]; then
+            gh api --method PATCH "repos/${REPO}/issues/comments/${COMMENT_ID}" \
+              -F body=@/tmp/intent-audit-comment.md >/dev/null
+          else
+            gh api --method POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+              -F body=@/tmp/intent-audit-comment.md >/dev/null
+          fi
