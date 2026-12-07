@@ -10,10 +10,16 @@ import { fileURLToPath } from 'node:url';
 
 const cli = fileURLToPath(new URL('../bin/intent-audit.mjs', import.meta.url));
 
+function gitAt(repo, ...args) {
+  return execFileSync('git', args, {
+    cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+}
+
 function setup(t) {
   const repo = mkdtempSync(join(tmpdir(), 'intent-audit-cli-'));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
-  const git = (...args) => execFileSync('git', args, { cwd: repo, stdio: ['ignore', 'pipe', 'pipe'] });
+  const git = (...args) => gitAt(repo, ...args);
   git('init', '-b', 'main');
   git('config', 'user.email', 'test@example.invalid');
   git('config', 'user.name', 'Intent Audit Tests');
@@ -40,6 +46,7 @@ test('CLI prints help without consulting a repository and reports invalid input'
   assert.match(help.stdout, /Usage: intent-audit \[range\]/);
   assert.match(help.stdout, /Use base\.\.\.head \(three dots\) when comparing a PR/);
   assert.match(help.stdout, /--gh-pr <number>/);
+  assert.match(help.stdout, /--resolve-issues/);
   for (const [args, message] of [
     [['--runner', 'invalid'], /unknown runner/],
     [['--provider', 'invalid'], /unknown provider/],
@@ -76,7 +83,7 @@ test('CLI reads claims and rules, writes JSON, and produces the fixed Japanese p
   assert.equal(data.repo, repo);
   assert.equal(data.project_rules, '表示文字列と内部値を区別する');
   assert.deepEqual(data.claimed_intent, {
-    claim: '表示の変更', pr_title: '表示修正', pr_body: '変更の根拠\n2行目', commit_subjects: ['Save new value'],
+    claim: '表示の変更', pr_title: '表示修正', pr_body: '変更の根拠\n2行目', commit_subjects: ['Save new value'], commit_bodies: [],
   });
   const prompt = run(['--runner', 'prompt', '--claim', '表示の変更'], { cwd: repo });
   assert.equal(prompt.status, 0, prompt.stderr);
@@ -93,6 +100,10 @@ test('CLI reads claims and rules, writes JSON, and produces the fixed Japanese p
   assert.match(instructions, /「特になし」の1行/);
   assert.match(instructions, /最大3問、各1〜2文/);
   assert.match(instructions, /通常のコードスタイルレビューやリファクタリング提案は禁止/);
+  assert.match(instructions, /監査対象は変更の前後で起きた変化.*のみ/);
+  assert.match(instructions, /新規追加コンテンツ、ビジネス条件、契約文言.*内容レビュー）は禁止/);
+  assert.match(instructions, /既存仕様との衝突や確認すべき見落としがなければ.*確認質問は0件（「特になし」）/);
+  assert.doesNotMatch(instructions, /比較範囲が逆向き/);
   const embedded = JSON.parse(json);
   assert.equal(embedded.range, 'HEAD~1..HEAD');
   assert.equal(embedded.code_changes[0].hunks[0].original_commits[0].summary, 'Save old value');
@@ -101,7 +112,7 @@ test('CLI reads claims and rules, writes JSON, and produces the fixed Japanese p
 
 test('CLI uses GitHub PR metadata and a three-dot range unless explicitly overridden', t => {
   const repo = setup(t);
-  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const git = (...args) => gitAt(repo, ...args);
   const base = git('rev-parse', 'main');
   const fork = git('rev-parse', 'main~1');
   git('switch', '-c', 'feature', fork);
@@ -135,6 +146,10 @@ test('CLI uses GitHub PR metadata and a three-dot range unless explicitly overri
     const { writeSync } = require('node:fs');
     assert.equal(process.cwd(), ${JSON.stringify(repo)});
     assert.deepEqual(process.argv.slice(2), ['pr', 'view', '42', '--json', 'title,body,baseRefOid,headRefOid']);
+    if (process.env.AUDIT_TEST_GH_HANG) {
+      setInterval(() => {}, 1000);
+      return;
+    }
     if (process.env.AUDIT_TEST_GH_UNAUTHENTICATED) {
       writeSync(2, 'GitHub CLI is not authenticated\\nRun gh auth login\\n');
       process.exitCode = 4;
@@ -150,7 +165,7 @@ test('CLI uses GitHub PR metadata and a three-dot range unless explicitly overri
   assert.equal(data.resolved_head, head);
   assert.deepEqual(data.code_changes.map(file => file.path), ['feature.js']);
   assert.deepEqual(data.claimed_intent, {
-    claim: null, pr_title: metadata.title, pr_body: metadata.body, commit_subjects: ['Add feature'],
+    claim: null, pr_title: metadata.title, pr_body: metadata.body, commit_subjects: ['Add feature'], commit_bodies: [],
   });
   for (const [flag, field, otherField, otherValue] of [
     ['--pr-title', 'pr_title', 'pr_body', metadata.body],
@@ -174,8 +189,9 @@ test('CLI uses GitHub PR metadata and a three-dot range unless explicitly overri
   for (const [failureEnv, message] of [
     [missingRefEnv, /cannot resolve commit 1{40} locally.*fetch/],
     [{ ...env, AUDIT_TEST_GH_UNAUTHENTICATED: '1' }, /GitHub CLI authentication.*gh auth login/],
+    [{ ...env, AUDIT_TEST_GH_HANG: '1', INTENT_AUDIT_GH_TIMEOUT_MS: '250' }, /gh pr view 42: .*ETIMEDOUT/],
   ]) {
-    const failed = run(args, { env: failureEnv });
+    const failed = run(args, { env: failureEnv, timeout: 5000 });
     assert.equal(failed.status, 1);
     assert.equal(failed.stdout, '');
     assert.match(failed.stderr, message);
@@ -319,4 +335,182 @@ test('CLI sends API requests with the selected provider and detects API keys', t
   }, ['--import', preload]);
   assert.equal(rejected.status, 1);
   assert.equal(rejected.stderr, `intent-audit: openai API: HTTP 429: rate limit ${'x'.repeat(389)}\n`);
+});
+
+test('package version is 0.2.0', () => {
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.equal(pkg.version, '0.2.0');
+});
+
+test('empty diffs skip all LLM runners and still support JSON, prompt and --out', t => {
+  const repo = setup(t);
+  const git = (...args) => gitAt(repo, ...args);
+  const base = git('rev-parse', 'HEAD');
+  git('commit', '--allow-empty', '-m', 'No changes');
+  const head = git('rev-parse', 'HEAD');
+  const range = `${base}..${head}`;
+  const dir = join(repo, 'stubs');
+  mkdirSync(dir);
+  for (const name of ['claude', 'codex']) {
+    writeFileSync(join(dir, name), `#!${process.execPath}\nprocess.exit(99);\n`, { mode: 0o755 });
+  }
+  const preload = join(dir, 'fetch-stub.mjs');
+  writeFileSync(preload, 'globalThis.fetch = () => { throw new Error("unexpected LLM request"); };\n');
+  const env = { ...process.env, PATH: dir + delimiter + process.env.PATH, OPENAI_API_KEY: 'test' };
+  const options = { cwd: repo, env };
+  const expected = `base: ${base}\nhead: ${head}\n差分が空のため未監査（LLM 未実行）\n`;
+  for (const runner of ['claude', 'codex', 'api']) {
+    const result = run([range, '--runner', runner, '--provider', 'openai'], options, ['--import', preload]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, expected);
+  }
+  const reversed = run([`${head}..${base}`, '--runner', 'claude'], options);
+  assert.equal(reversed.status, 0, reversed.stderr);
+  assert.equal(reversed.stdout,
+    `base: ${head}\nhead: ${base}\n差分が空のため未監査（LLM 未実行）\n比較範囲が逆向きです（head が base の祖先）。\n`);
+  const out = join(repo, 'audit.txt');
+  const result = run([range, '--out', out], options);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '');
+  assert.equal(readFileSync(out, 'utf8'), expected);
+  const json = run([range, '--runner', 'json'], options);
+  assert.equal(json.status, 0, json.stderr);
+  assert.equal(JSON.parse(json.stdout).blind_spots.empty_diff, true);
+  const prompt = run([range, '--runner', 'prompt'], options);
+  assert.equal(prompt.status, 0, prompt.stderr);
+  assert.equal(JSON.parse(prompt.stdout.split('監査 JSON\n')[1]).blind_spots.empty_diff, true);
+});
+
+test('CLI appends deterministic notes after the LLM output for all flagged conditions', t => {
+  const repo = setup(t);
+  const git = (...args) => gitAt(repo, ...args);
+  writeFileSync(join(repo, 'AGENTS.md'), 'Repository rules\n');
+  for (let index = 0; index < 6; index++) writeFileSync(join(repo, `note-${index}.md`), 'x'.repeat(250 - index) + '\n');
+  git('add', '-A');
+  git('commit', '-m', 'Add notes and rules');
+  const dir = join(repo, 'stubs');
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'claude'), `#!${process.execPath}
+    const { readFileSync, writeSync } = require('node:fs');
+    readFileSync(0, 'utf8');
+    writeSync(1, 'Fixture audit\\n');
+  `, { mode: 0o755 });
+  const options = { cwd: repo, env: { ...process.env, PATH: dir + delimiter + process.env.PATH } };
+  const args = ['HEAD..HEAD~1', '--max-json-bytes', '1'];
+  const json = run([...args, '--runner', 'json'], options);
+  assert.equal(json.status, 0, json.stderr);
+  const { blind_spots: blind } = JSON.parse(json.stdout);
+  assert.equal(blind.truncated_files.length, 7);
+  const prompt = run([...args, '--runner', 'prompt'], options);
+  assert.equal(prompt.status, 0, prompt.stderr);
+  assert.match(prompt.stdout, /比較範囲が逆向きである可能性を、応答の最初に必ず指摘/);
+  assert.doesNotMatch(prompt.stdout, /\[intent-audit 決定論メモ\]/);
+  const out = join(repo, 'audit.txt');
+  const result = run([...args, '--out', out], options);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '');
+  const output = readFileSync(out, 'utf8');
+  assert.match(output, /^Fixture audit\n\n---\n\[intent-audit 決定論メモ\]\n/);
+  assert.match(output, /7 件.*--max-json-bytes/);
+  for (const name of blind.truncated_files.slice(0, 5)) assert.ok(output.includes(JSON.stringify(name)));
+  assert.ok(!output.includes(JSON.stringify(blind.truncated_files[5])));
+  assert.match(output, /切り詰め後も JSON が上限を超えています/);
+  assert.match(output, /比較範囲が逆向き/);
+  assert.match(output, /ルールが変更されたファイルは "AGENTS\.md"/);
+});
+
+test('--resolve-issues prefers code references, deduplicates numbers and continues after lookup failures', t => {
+  const repo = setup(t);
+  const git = (...args) => gitAt(repo, ...args);
+  writeFileSync(join(repo, 'README.md'), 'Original promise\n');
+  git('add', 'README.md');
+  git('commit', '-m', 'Document #91');
+  writeFileSync(join(repo, 'app.js'), 'const before = true;\n');
+  git('add', 'app.js');
+  git('commit', '-m', 'Implement #21 GH-21 GH-22', '-m', 'Follow #23 #24 #25 #26 and OPS-27');
+  writeFileSync(join(repo, 'app.js'), 'const after = true;\n');
+  writeFileSync(join(repo, 'README.md'), 'Updated promise\n');
+  git('add', 'app.js', 'README.md');
+  git('commit', '-m', 'Change behavior #99');
+
+  const dir = join(repo, 'stubs');
+  const log = join(dir, 'gh-calls');
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'gh'), `#!${process.execPath}
+    const assert = require('node:assert/strict');
+    const { appendFileSync, writeSync } = require('node:fs');
+    const [kind, verb, rawNumber, flag, fields] = process.argv.slice(2);
+    assert.equal(process.cwd(), ${JSON.stringify(repo)});
+    assert.deepEqual([verb, flag, fields], ['view', '--json', 'number,title,body,state,url']);
+    appendFileSync(${JSON.stringify(log)}, kind + ' ' + rawNumber + '\\n');
+    const number = Number(rawNumber);
+    if (number === 23 && process.env.AUDIT_TEST_GH_HANG) {
+      setInterval(() => {}, 1000);
+      return;
+    }
+    if ((kind === 'issue' && number === 22) || number === 23) {
+      writeSync(2, 'fixture lookup failure\\n');
+      process.exit(1);
+    }
+    writeSync(1, JSON.stringify({
+      number, title: 'Title ' + number, body: '𠮷'.repeat(405), state: 'CLOSED',
+      url: 'https://example.invalid/' + (kind === 'pr' || number === 24 ? 'pull' : 'issues') + '/' + number,
+    }));
+  `, { mode: 0o755 });
+  writeFileSync(join(dir, 'claude'), `#!${process.execPath}
+    const { readFileSync, writeSync } = require('node:fs');
+    readFileSync(0, 'utf8');
+    writeSync(1, 'Fixture audit');
+  `, { mode: 0o755 });
+  const options = { cwd: repo, env: { ...process.env, PATH: dir + delimiter + process.env.PATH } };
+  const args = ['HEAD~1..HEAD', '--runner', 'json'];
+  const byDefault = run(args, options);
+  assert.equal(byDefault.status, 0, byDefault.stderr);
+  assert.equal(existsSync(log), false);
+  assert.equal(JSON.parse(byDefault.stdout).resolved_issues, undefined);
+  const resolved = run([...args, '--resolve-issues'], options);
+  assert.equal(resolved.status, 0, resolved.stderr);
+  assert.equal(resolved.stderr, '');
+  const data = JSON.parse(resolved.stdout);
+  const [docCommit] = data.other_files[0].hunks[0].original_commits;
+  assert.deepEqual(data.original_commit_details[docCommit.sha], {
+    date: docCommit.date, summary: 'Document #91', issue_refs: ['#91'],
+  });
+  assert.deepEqual(data.resolved_issues, [
+    [21, 'issue'], [22, 'pr'], [24, 'pr'], [25, 'issue'],
+  ].map(([number, kind]) => ({
+    number, kind, title: `Title ${number}`, state: 'CLOSED', body_excerpt: '𠮷'.repeat(400),
+    url: `https://example.invalid/${kind === 'pr' ? 'pull' : 'issues'}/${number}`,
+  })));
+  assert.deepEqual(data.blind_spots.issue_lookup_failures, [{
+    number: 23, reason: 'gh issue view: fixture lookup failure / gh pr view: fixture lookup failure',
+  }]);
+  assert.equal(readFileSync(log, 'utf8'), 'issue 21\nissue 22\npr 22\nissue 23\npr 23\nissue 24\nissue 25\n');
+  const prompt = run(['--runner', 'prompt', '--resolve-issues'], options);
+  assert.equal(prompt.status, 0, prompt.stderr);
+  assert.match(prompt.stdout, /original_commits の SHA に対応する original_commit_details を参照/);
+  assert.match(prompt.stdout, /resolved_issues は元コミットが参照していた過去の Issue\/PR の背景として参照/);
+
+  const expected = structuredClone(data);
+  for (const entry of Object.values(expected.original_commit_details)) delete entry.body;
+  for (const issue of expected.resolved_issues) delete issue.body_excerpt;
+  const clipped = run([...args, '--resolve-issues', '--max-json-bytes', String(Buffer.byteLength(JSON.stringify(expected)))], options);
+  assert.equal(clipped.status, 0, clipped.stderr);
+  assert.deepEqual(JSON.parse(clipped.stdout), expected);
+
+  const audit = run(['--runner', 'claude', '--resolve-issues'], options);
+  assert.equal(audit.status, 0, audit.stderr);
+  assert.match(audit.stdout, /^Fixture audit\n\n---\n\[intent-audit 決定論メモ\]\n- Issue\/PR の取得に失敗しました（#23）。\n$/);
+
+  const timedOut = run([...args, '--resolve-issues'], {
+    ...options, timeout: 5000,
+    env: { ...options.env, INTENT_AUDIT_GH_TIMEOUT_MS: '250', AUDIT_TEST_GH_HANG: '1' },
+  });
+  assert.equal(timedOut.status, 0, timedOut.stderr);
+  const timeoutData = JSON.parse(timedOut.stdout);
+  assert.deepEqual(timeoutData.resolved_issues, data.resolved_issues);
+  assert.equal(timeoutData.blind_spots.issue_lookup_failures.length, 1);
+  const [failure] = timeoutData.blind_spots.issue_lookup_failures;
+  assert.equal(failure.number, 23);
+  assert.match(failure.reason, /gh issue view: .*ETIMEDOUT \/ gh pr view: .*ETIMEDOUT/);
 });

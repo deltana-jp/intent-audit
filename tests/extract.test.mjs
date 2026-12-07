@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { constants, accessSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { constants, accessSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { extractAuditData } from '../src/extract.mjs';
+import { isAncestor } from '../src/git.mjs';
 
 function setup(t) {
   const repo = mkdtempSync(join(tmpdir(), 'intent-audit-extract-'));
@@ -20,9 +21,9 @@ function setup(t) {
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, content);
   };
-  const commit = subject => {
+  const commit = (subject, body) => {
     git('add', '-A');
-    git('commit', '-m', subject);
+    git('commit', '-m', subject, ...(body === undefined ? [] : ['-m', body]));
     return git('rev-parse', 'HEAD');
   };
   git('init', '-b', 'main');
@@ -75,7 +76,7 @@ test('extracts structured contracts, removed intent, test revisions and blind sp
   assert.equal(data.resolved_base, base);
   assert.equal(data.resolved_head, head);
   assert.deepEqual(data.claimed_intent, {
-    claim: '画面表示だけ変更', pr_title: 'Label', pr_body: 'One line', commit_subjects: ['Update label'],
+    claim: '画面表示だけ変更', pr_title: 'Label', pr_body: 'One line', commit_subjects: ['Update label'], commit_bodies: [],
   });
   assert.equal(data.project_rules, null);
   assert.deepEqual(data.summary, {
@@ -136,6 +137,8 @@ test('extracts structured contracts, removed intent, test revisions and blind sp
     blame_failures: [],
     rules_modified: false,
     modified_rule_files: [],
+    empty_diff: false,
+    reversed_range: false,
   });
 });
 
@@ -162,6 +165,7 @@ test('three-dot ranges use the merge base and renamed hunks blame the original p
   assert.deepEqual(threeDot.claimed_intent.commit_subjects, ['Rename and adjust a line']);
   assert.equal(threeDot.summary.total_files, 1);
   assert.equal(twoDot.summary.total_files, 2);
+  assert.equal(twoDot.blind_spots.reversed_range, false);
   assert.equal(threeDot.code_changes[0].old_path, oldPath);
   assert.deepEqual(threeDot.code_changes[0].hunks[0].original_commits.map(item => item.sha), [fork]);
   assert.equal(threeDot.test_changes.zero_test_changes, true);
@@ -203,7 +207,7 @@ test('contract entries keep unparsed changes at the correct line offsets in real
   }
 });
 
-test('byte budget truncates larger code first and preserves all required evidence', t => {
+test('byte budget truncates surviving code hunks from largest to smallest', t => {
   const { repo, write, commit } = setup(t);
   write('package.json', '{"version":"1"}\n');
   write('src/large.js', 'const previous = true;\n');
@@ -217,6 +221,7 @@ test('byte budget truncates larger code first and preserves all required evidenc
   commit('After');
   const args = { repo, range: 'HEAD~1..HEAD', claim: '変更意図' };
   const full = extractAuditData(args);
+  assert.deepEqual(full.original_commit_details, {});
   const clipped = extractAuditData({ ...args, maxJsonBytes: 1900 });
   assert.ok(Buffer.byteLength(JSON.stringify(clipped)) <= 1900);
   assert.deepEqual(clipped.blind_spots.truncated_files, ['src/large.js']);
@@ -225,14 +230,45 @@ test('byte budget truncates larger code first and preserves all required evidenc
   assert.ok(clipped.code_changes[0].hunks[0].added.length < full.code_changes[0].hunks[0].added.length);
   assert.deepEqual(clipped.code_changes[1], full.code_changes[1]);
   assert.deepEqual(clipped.blind_spots.di_or_reflection_hints, full.blind_spots.di_or_reflection_hints);
+  const expected = structuredClone(full);
+  expected.code_changes[0].hunks = [];
+  expected.blind_spots.truncated_files = ['src/large.js'];
+  expected.blind_spots.large_diff = true;
+  assert.deepEqual(extractAuditData({ ...args, maxJsonBytes: Buffer.byteLength(JSON.stringify(expected)) }), expected);
+  expected.code_changes[1].hunks = [];
+  expected.blind_spots.truncated_files.push('src/small.js');
+  assert.deepEqual(extractAuditData({ ...args, maxJsonBytes: Buffer.byteLength(JSON.stringify(expected)) }), expected);
   const tooSmall = extractAuditData({ ...args, maxJsonBytes: 1 });
   assert.deepEqual(tooSmall.blind_spots.truncated_files, ['src/large.js', 'src/small.js']);
-  assert.deepEqual(tooSmall.code_changes, []);
+  assert.deepEqual(tooSmall.code_changes, [
+    { path: 'src/large.js', status: 'M', hunks: [] },
+    { path: 'src/small.js', status: 'A', hunks: [] },
+  ]);
   assert.equal(tooSmall.blind_spots.budget_exceeded, true);
   for (const key of ['contracts', 'claimed_intent', 'test_changes', 'summary']) {
     assert.deepEqual(clipped[key], full[key]);
     assert.deepEqual(tooSmall[key], full[key]);
   }
+});
+
+test('keeps the rename source when the budget cannot fit any code hunk', t => {
+  const { repo, git, write, commit } = setup(t);
+  const unchanged = Array.from({ length: 10 }, (_, i) => `const value${i} = ${i};\n`).join('');
+  write('old.js', unchanged + 'const flag = false;\n');
+  commit('Before');
+  git('mv', 'old.js', 'new.js');
+  write('new.js', unchanged + 'const flag = true;\n');
+  commit('Rename with a change');
+  const args = { repo, range: 'HEAD~1..HEAD' };
+  const full = extractAuditData(args);
+  assert.equal(full.code_changes[0].hunks.length, 1);
+  const tiny = extractAuditData({ ...args, maxJsonBytes: 1 });
+  assert.deepEqual(tiny.code_changes, [{ ...full.code_changes[0], hunks: [] }]);
+  assert.deepEqual(tiny.blind_spots.renamed_files, [
+    { path: 'new.js', status: full.code_changes[0].status, old_path: 'old.js' },
+  ]);
+  assert.deepEqual(tiny.blind_spots.truncated_files, ['new.js']);
+  assert.equal(tiny.blind_spots.budget_exceeded, true);
 });
 
 test('classifies source under docs and preserves test, docs and other evidence under budget pressure', t => {
@@ -260,8 +296,8 @@ test('classifies source under docs and preserves test, docs and other evidence u
     ['@Ignore', 'assertEquals(2, result)', 'it.skip("works", check);', 'xit("old", check);', 'xtest("new", check);']);
   assert.match(full.other_files.find(file => file.kind === 'docs').hunks[0].added[0], /^after /);
   assert.match(full.other_files.find(file => file.kind === 'other').hunks[0].added[0], /^flag=/);
-  const clipped = extractAuditData({ ...args, maxJsonBytes: 1800 });
-  assert.ok(Buffer.byteLength(JSON.stringify(clipped)) <= 1800);
+  const clipped = extractAuditData({ ...args, maxJsonBytes: 1900 });
+  assert.ok(Buffer.byteLength(JSON.stringify(clipped)) <= 1900);
   assert.equal(clipped.blind_spots.budget_exceeded, undefined);
   assert.ok(clipped.blind_spots.truncated_files.includes('docs/notes.txt'));
   const tiny = extractAuditData({ ...args, maxJsonBytes: 1 });
@@ -269,7 +305,7 @@ test('classifies source under docs and preserves test, docs and other evidence u
   assert.deepEqual(tiny.code_changes, [{
     path: 'src/Removed.kt', status: 'D', deleted_file: true, line_count: 50,
     original_commits: [{ sha: base, date: '2024-03-02', summary: 'Establish behavior' }],
-  }]);
+  }, { path: 'src/docs/Foo.kt', status: 'M', hunks: [] }]);
   assert.deepEqual(tiny.other_files, full.other_files.map(({ hunks, ...file }) => file));
   assert.deepEqual(tiny.test_changes.diff_excerpts, full.test_changes.diff_excerpts.map(({ hunks, ...file }) => file));
 });
@@ -358,7 +394,7 @@ test('blames important document hunks against the resolved base and truncates th
   assert.deepEqual(documents.get(removed).hunks[0].added, []);
   assert.equal(documents.get('docs/notes.md').hunks[0].original_commits, undefined);
 
-  const budget = 3000;
+  const budget = 3100;
   const clipped = extractAuditData({ ...args, maxJsonBytes: budget });
   assert.ok(Buffer.byteLength(JSON.stringify(clipped)) <= budget);
   assert.deepEqual(clipped.blind_spots.truncated_files, [removed]);
@@ -370,11 +406,11 @@ test('blames important document hunks against the resolved base and truncates th
 
 test('blame failures are recorded for modified and deleted files while other Git evidence is retained', t => {
   const { repo, write, commit } = setup(t);
-  for (const path of ['deleted.js', 'modified.js', 'ok.js']) write(path, 'function old() {}\n');
+  for (const path of ['deleted.js', 'modified.js', 'ok.js', 'ok-too.js']) write(path, 'function old() {}\n');
   write('docs/SPEC.md', 'Original specification\n');
   const base = commit('Before');
   rmSync(join(repo, 'deleted.js'));
-  for (const path of ['modified.js', 'ok.js']) write(path, 'function updated() {}\n');
+  for (const path of ['modified.js', 'ok.js', 'ok-too.js']) write(path, 'function updated() {}\n');
   write('docs/SPEC.md', 'Updated specification\n');
   commit('After');
 
@@ -391,15 +427,19 @@ test('blame failures are recorded for modified and deleted files while other Git
   const binDir = join(repo, 'stubs');
   mkdirSync(binDir);
   const stub = join(binDir, 'git');
+  const bodyLookups = join(repo, 'body-lookups');
   writeFileSync(stub, `#!${process.execPath}
     const { spawnSync } = require('node:child_process');
     const args = process.argv.slice(2);
     const command = args[3];
     const path = args.at(-1);
     if (command === 'log' && !args.includes('--no-show-signature')) process.exit(13);
+    if (command === 'show' && args.includes('--format=%b')) {
+      require('node:fs').appendFileSync(${JSON.stringify(bodyLookups)}, args.at(-2) + '\\n');
+    }
     if (command === 'blame') {
       if (!args.includes('--no-textconv')) process.exit(14);
-      if (path !== 'ok.js') {
+      if (!path.startsWith('ok')) {
         require('node:fs').writeSync(2, 'blame fixture failure for ' + path + '\\n');
         process.exit(1);
       }
@@ -414,12 +454,109 @@ test('blame failures are recorded for modified and deleted files while other Git
     { path: 'docs/SPEC.md', reason: 'git blame: blame fixture failure for docs/SPEC.md' },
     { path: 'modified.js', reason: 'git blame: blame fixture failure for modified.js' },
   ]);
-  const [deleted, modified, ok] = data.code_changes;
+  const [deleted, modified, ...successful] = data.code_changes;
   assert.deepEqual(deleted.original_commits, []);
   assert.deepEqual(modified.hunks[0].original_commits, []);
   assert.deepEqual(data.other_files[0].hunks[0], {
     header: '@@ -1 +1 @@', removed: ['Original specification'], added: ['Updated specification'], original_commits: [],
   });
-  assert.deepEqual(ok.hunks[0].original_commits.map(({ sha }) => sha), [base]);
+  for (const file of successful) assert.deepEqual(file.hunks[0].original_commits.map(({ sha }) => sha), [base]);
+  assert.equal(readFileSync(bodyLookups, 'utf8'), `${base}\n`);
   assert.deepEqual(data.claimed_intent.commit_subjects, ['After']);
+});
+
+test('detects reversed and empty ranges independently', t => {
+  const { repo, write, commit } = setup(t);
+  write('app.js', 'const value = 1;\n');
+  const original = commit('Before');
+  write('app.js', 'const value = 2;\n');
+  const changed = commit('Change');
+  write('app.js', 'const value = 1;\n');
+  const restored = commit('Restore');
+
+  assert.equal(isAncestor(repo, original, changed), true);
+  assert.equal(isAncestor(repo, changed, original), false);
+  assert.throws(() => isAncestor(repo, 'missing-ref', restored), /git merge-base/);
+  for (const [range, empty, reversed] of [
+    [`${original}..${changed}`, false, false],
+    [`${changed}..${original}`, false, true],
+    [`${original}..${restored}`, true, false],
+    [`${restored}..${original}`, true, true],
+    ['HEAD..HEAD', true, false],
+    [`${changed}...${original}`, true, false],
+  ]) {
+    const { summary, blind_spots: blind } = extractAuditData({ repo, range });
+    assert.equal(summary.total_files === 0, empty, range);
+    assert.equal(blind.empty_diff, empty, range);
+    assert.equal(blind.reversed_range, reversed, range);
+  }
+});
+
+test('keeps up to ten claimed bodies and extracts references from full original messages', t => {
+  const { repo, write, commit } = setup(t);
+  for (const path of ['app.js', 'removed.js', 'README.md']) write(path, 'function old() {}\n');
+  const summary = 'Support #123 and GH-234 with ABC9-345, skip x#456 and #1a2b3c';
+  const body = `See #123 and AB-678. UTF-8 SHA-256 SHA-1 MD-5 HTTP-2 TLS-1.3 ISO-8601.\n${'𠮷'.repeat(245)} #789、参照#890`;
+  const base = commit(summary, body);
+  const expectedOriginal = { sha: base, date: '2024-03-02', summary };
+  const bodies = [];
+  for (let index = 0; index < 12; index++) {
+    const summary = `Update ${index}`;
+    const body = `Details ${index}\n${'𠮷'.repeat(400)}`;
+    write('app.js', `function changed${index}() {}\n`);
+    bodies.unshift({ sha: commit(summary, body), summary, body: Array.from(body).slice(0, 400).join('') });
+  }
+  rmSync(join(repo, 'removed.js'));
+  write('README.md', 'New promise\n');
+  commit('No body');
+  const data = extractAuditData({ repo, range: `${base}..HEAD` });
+  assert.deepEqual(data.claimed_intent.commit_subjects, ['No body', ...bodies.map(({ summary }) => summary)]);
+  assert.deepEqual(data.claimed_intent.commit_bodies, bodies.slice(0, 10));
+  assert.deepEqual(data.code_changes[0].hunks[0].original_commits, [expectedOriginal]);
+  assert.deepEqual(data.code_changes[1].original_commits, [expectedOriginal]);
+  assert.deepEqual(data.other_files[0].hunks[0].original_commits, [expectedOriginal]);
+  assert.deepEqual(data.original_commit_details, {
+    [base]: {
+      date: expectedOriginal.date, summary, body: Array.from(body).slice(0, 240).join(''),
+      issue_refs: ['#123', 'GH-234', 'ABC9-345', 'AB-678', '#789', '#890'],
+    },
+  });
+});
+
+test('budget cuts other and test hunks before deleted code details and surviving code', t => {
+  const { repo, write, commit } = setup(t);
+  write('app.js', 'const previous = true;\n');
+  const lines = [];
+  for (let index = 0; index < 4; index++) {
+    for (let count = index; count < 4; count++) {
+      lines.push(`function removed${index}_${count}_${'longName'.repeat(12)}() {}\n`);
+    }
+    write('removed.js', lines.join(''));
+    commit(`Add functions ${index}`, 'Rationale '.repeat(24));
+  }
+  rmSync(join(repo, 'removed.js'));
+  write('app.js', `const current = "${'a'.repeat(5000)}";\n`);
+  write('a.md', 'x'.repeat(520) + '\n');
+  write('z.md', 'x'.repeat(620) + '\n');
+  write('tests/a.js', 'x'.repeat(220) + '\n');
+  write('tests/z.js', 'x'.repeat(320) + '\n');
+  commit('Change behavior');
+  const args = { repo, range: 'HEAD~1..HEAD' };
+  const full = extractAuditData(args);
+  const expected = structuredClone(full);
+  for (const entry of Object.values(expected.original_commit_details)) delete entry.body;
+  const deleted = expected.code_changes.find(change => change.deleted_file);
+  for (const file of [...expected.other_files, ...expected.test_changes.diff_excerpts]) delete file.hunks;
+  delete deleted.removed_symbols;
+  deleted.original_commits = deleted.original_commits.slice(0, 2);
+  const order = ['z.md', 'a.md', 'tests/z.js', 'tests/a.js', 'removed.js'];
+  expected.blind_spots.truncated_files = order;
+  expected.blind_spots.large_diff = true;
+  const clipped = extractAuditData({ ...args, maxJsonBytes: Buffer.byteLength(JSON.stringify(expected)) });
+  assert.deepEqual(clipped, expected);
+  assert.deepEqual(deleted.original_commits.map(({ summary }) => summary), ['Add functions 0', 'Add functions 1']);
+  const tiny = extractAuditData({ ...args, maxJsonBytes: 1 });
+  assert.deepEqual(tiny.blind_spots.truncated_files, [...order, 'app.js']);
+  assert.equal(tiny.blind_spots.budget_exceeded, true);
+  assert.deepEqual(tiny.code_changes, [{ path: 'app.js', status: 'M', hunks: [] }, deleted]);
 });

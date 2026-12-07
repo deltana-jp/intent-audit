@@ -18,12 +18,18 @@ export function repositoryRoot(repo) {
   return git(repo, 'rev-parse', '--show-toplevel').replace(/\r?\n$/, '');
 }
 
+function gh(repo, args) {
+  const timeout = Number(process.env.INTENT_AUDIT_GH_TIMEOUT_MS);
+  return execFileSync('gh', args, {
+    cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: Number.isInteger(timeout) && timeout > 0 && timeout <= 2_147_483_647 ? timeout : 10_000,
+  });
+}
+
 export function pullRequest(repo, number) {
   let output;
   try {
-    output = execFileSync('gh', ['pr', 'view', String(number), '--json', 'title,body,baseRefOid,headRefOid'], {
-      cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-    });
+    output = gh(repo, ['pr', 'view', String(number), '--json', 'title,body,baseRefOid,headRefOid']);
   } catch (error) {
     if (error.code === 'ENOENT') {
       throw new Error('--gh-pr requires GitHub CLI (gh) on PATH', { cause: error });
@@ -40,6 +46,31 @@ export function pullRequest(repo, number) {
   const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
   const range = oid.test(baseRefOid) && oid.test(headRefOid) ? `${baseRefOid}...${headRefOid}` : undefined;
   return { title, body, range };
+}
+
+export function issueOrPullRequest(repo, number) {
+  const failures = [];
+  for (const kind of ['issue', 'pr']) {
+    try {
+      const output = gh(repo, [kind, 'view', String(number), '--json', 'number,title,body,state,url']);
+      const item = JSON.parse(output);
+      return { ...item, kind: item.url?.includes('/pull/') ? 'pr' : kind };
+    } catch (error) {
+      const detail = error.stderr?.trim().split('\n')[0] || error.message.split('\n')[0];
+      failures.push(`gh ${kind} view: ${detail}`);
+    }
+  }
+  throw new Error(failures.join(' / '));
+}
+
+export function isAncestor(repo, ancestor, descendant) {
+  try {
+    git(repo, 'merge-base', '--is-ancestor', '--', ancestor, descendant);
+    return true;
+  } catch (error) {
+    if (error.cause?.status === 1) return false;
+    throw error;
+  }
 }
 
 function resolveCommit(repo, ref) {
@@ -111,9 +142,19 @@ export function showFile(repo, rev, file) {
   return blob ? git(repo, 'show', '--no-textconv', blob[1]) : null;
 }
 
-export function logSubjects(repo, diffExpr) {
-  const subjects = git(repo, 'log', '--no-show-signature', '--no-notes', '--no-decorate', '--format=%s', '-z', diffExpr, '--');
-  return subjects ? subjects.split('\0').slice(0, -1) : [];
+export function logCommits(repo, diffExpr) {
+  const fields = git(repo, 'log', '--no-show-signature', '--no-notes', '--no-decorate',
+    '--format=%H%x00%s%x00%b', '-z', diffExpr, '--').split('\0');
+  const commits = [];
+  for (let index = 0; index + 2 < fields.length; index += 3) {
+    const [sha, summary, body] = fields.slice(index, index + 3);
+    commits.push({ sha, summary, body: body.trim() });
+  }
+  return commits;
+}
+
+export function commitBody(repo, sha) {
+  return git(repo, 'show', '-s', '--no-show-signature', '--format=%b', sha, '--').trim();
 }
 
 function blameCommits(repo, rev, file, lines = []) {

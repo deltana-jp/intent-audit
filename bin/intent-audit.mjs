@@ -16,6 +16,7 @@ const help = `Usage: intent-audit [range] [options]
   --provider <name>           anthropic, openai, or gemini (default: detect API key)
   --claim <text>              Developer's statement of intent
   --gh-pr <number>            Get the PR title, description, and range from GitHub CLI
+  --resolve-issues             Look up up to five referenced GitHub issues or PRs (default: off)
   --pr-title <text>           Pull request title
   --pr-body <text>            Pull request description
   --rules <file>              Project rules (default: .intent-audit.md from the resolved base)
@@ -23,6 +24,34 @@ const help = `Usage: intent-audit [range] [options]
   --out <file>                Write result to a file
   --help                      Show this help
 `;
+
+function appendAuditNotes(result, data) {
+  const {
+    truncated_files: truncated, budget_exceeded, reversed_range, rules_modified, modified_rule_files,
+    issue_lookup_failures,
+  } = data.blind_spots;
+  const notes = [];
+  if (truncated.length) {
+    const paths = truncated.slice(0, 5).map(path => JSON.stringify(path)).join('、');
+    notes.push(`- 差分の一部を省略したファイルは ${truncated.length} 件です（先頭5件までを表示）。${paths}。詳細を含めるには --max-json-bytes を増やしてください。`);
+  }
+  if (budget_exceeded) {
+    notes.push('- 切り詰め後も JSON が上限を超えています。必要に応じて --max-json-bytes を増やしてください。');
+  }
+  if (reversed_range) {
+    notes.push('- head は base の祖先です。比較範囲が逆向きの可能性があります。');
+  }
+  if (rules_modified) {
+    const paths = modified_rule_files.map(path => JSON.stringify(path)).join('、');
+    notes.push(`- 比較範囲内でルールが変更されたファイルは ${paths} です。`);
+  }
+  if (issue_lookup_failures?.length) {
+    const refs = issue_lookup_failures.map(({ number }) => `#${number}`).join('、');
+    notes.push(`- Issue/PR の取得に失敗しました（${refs}）。`);
+  }
+  if (!notes.length) return result;
+  return `${result.trimEnd()}\n\n---\n[intent-audit 決定論メモ]\n${notes.join('\n')}\n`;
+}
 
 async function main() {
   const { values, positionals } = parseArgs({
@@ -34,6 +63,7 @@ async function main() {
       provider: { type: 'string' },
       claim: { type: 'string' },
       'gh-pr': { type: 'string' },
+      'resolve-issues': { type: 'boolean', default: false },
       'pr-title': { type: 'string' },
       'pr-body': { type: 'string' },
       rules: { type: 'string' },
@@ -66,6 +96,8 @@ async function main() {
   const pr = prNumber === undefined ? undefined : pullRequest(repo, Number(prNumber));
   const range = positionals[0] ?? (pr ? pr.range : 'HEAD~1..HEAD');
   if (range === undefined) throw new Error(`gh pr view ${prNumber}: missing or invalid base/head commit IDs`);
+  const { runner } = values;
+  const usesLlm = ['claude', 'codex', 'api'].includes(runner);
   const data = extractAuditData({
     repo,
     range,
@@ -74,14 +106,22 @@ async function main() {
     prBody: values['pr-body'] ?? pr?.body,
     rulesFile: values.rules,
     maxJsonBytes: budget === undefined ? undefined : Number(budget),
+    resolveIssues: values['resolve-issues'],
   });
-  const result = await runAudit({
-    data,
-    prompt: values.runner === 'json' ? undefined : buildPrompt(data),
-    runner: values.runner,
-    model: values.model,
-    provider: values.provider,
-  });
+  let result;
+  if (usesLlm && data.blind_spots.empty_diff) {
+    result = `base: ${data.resolved_base}\nhead: ${data.resolved_head}\n差分が空のため未監査（LLM 未実行）\n`;
+    if (data.blind_spots.reversed_range) result += '比較範囲が逆向きです（head が base の祖先）。\n';
+  } else {
+    result = await runAudit({
+      data,
+      prompt: runner === 'json' ? undefined : buildPrompt(data),
+      runner,
+      model: values.model,
+      provider: values.provider,
+    });
+    if (usesLlm) result = appendAuditNotes(result, data);
+  }
   if (values.out !== undefined) {
     writeFileSync(values.out, result);
   } else {

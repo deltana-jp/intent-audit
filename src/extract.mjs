@@ -2,8 +2,8 @@ import { readFileSync } from 'node:fs';
 import { basename, relative, resolve, sep } from 'node:path';
 import { diffGradle, diffManifest, diffPackageManifest, diffStringResources, diffWorkflow } from './contracts.mjs';
 import {
-  blameFileTopCommits, blameRange, diffFile, diffNameStatus, diffNumstat,
-  logSubjects, parseHunks, repositoryRoot, resolveRange, showFile,
+  blameFileTopCommits, blameRange, commitBody, diffFile, diffNameStatus, diffNumstat,
+  isAncestor, issueOrPullRequest, logCommits, parseHunks, repositoryRoot, resolveRange, showFile,
 } from './git.mjs';
 
 const kinds = ['manifest', 'gradle', 'strings', 'package_manifest', 'workflow', 'main_code', 'test_code', 'docs', 'other'];
@@ -139,6 +139,60 @@ function contractChange(kind, file, before, after, diff) {
   }
 }
 
+function excerpt(text, limit) {
+  return Array.from(text).slice(0, limit).join('');
+}
+
+const issueReference = /(?<![A-Za-z0-9])(?:#\d+\b|[A-Z][A-Z0-9]{1,9}-\d+\b)/g;
+const technicalReferences = new Set([
+  'UTF-8', 'UTF-16', 'UTF-32', 'SHA-1', 'SHA-2', 'SHA-3', 'SHA-224', 'SHA-256', 'SHA-384', 'SHA-512',
+  'MD-5', 'HTTP-1', 'HTTP-2', 'HTTP-3', 'TLS-1', 'SSL-2', 'SSL-3', 'ISO-8601',
+]);
+
+function collectOriginalCommitDetails(data) {
+  const seen = new Set();
+  const details = {};
+  for (const file of [...data.code_changes, ...data.other_files]) {
+    for (const { original_commits: commits = [] } of [file, ...(file.hunks ?? [])]) {
+      for (const { sha, date, summary } of commits) {
+        if (seen.has(sha)) continue;
+        seen.add(sha);
+        const body = commitBody(data.repo, sha);
+        const matches = `${summary}\n${body}`.match(issueReference) ?? [];
+        const issueRefs = [...new Set(matches.filter(ref => !technicalReferences.has(ref)))];
+        if (!body && !issueRefs.length) continue;
+        details[sha] = { date, summary };
+        if (body) details[sha].body = excerpt(body, 240);
+        if (issueRefs.length) details[sha].issue_refs = issueRefs;
+      }
+    }
+  }
+  return details;
+}
+
+function resolveOriginalIssues(data) {
+  const numbers = new Set();
+  for (const { issue_refs: refs = [] } of Object.values(data.original_commit_details)) {
+    for (const ref of refs) {
+      const match = /^(?:#|GH-)(\d+)$/.exec(ref);
+      if (!match) continue;
+      const number = Number(match[1]);
+      if (Number.isSafeInteger(number) && number > 0) numbers.add(number);
+      if (numbers.size === 5) break;
+    }
+    if (numbers.size === 5) break;
+  }
+  data.resolved_issues = [];
+  for (const number of numbers) {
+    try {
+      const { kind, title, state, body, url } = issueOrPullRequest(data.repo, number);
+      data.resolved_issues.push({ number, kind, title, state, body_excerpt: excerpt(body ?? '', 400), url });
+    } catch (error) {
+      (data.blind_spots.issue_lookup_failures ??= []).push({ number, reason: error.message });
+    }
+  }
+}
+
 function jsonBytes(value) {
   return Buffer.byteLength(JSON.stringify(value));
 }
@@ -157,9 +211,8 @@ function keepHunkLines(hunks, lineCount) {
 }
 
 function fitChange(change, availableBytes) {
-  if (!change.hunks) return null;
   let best = { ...change, hunks: [] };
-  if (jsonBytes(best) > availableBytes) return null;
+  if (jsonBytes(best) > availableBytes) return best;
 
   let low = 1;
   let high = change.hunks.reduce((sum, hunk) => sum + hunk.removed.length + hunk.added.length, 0);
@@ -176,60 +229,70 @@ function fitChange(change, availableBytes) {
   return best;
 }
 
-function limitChanges(data, maxBytes) {
+function fitToBudget(data, maxBytes) {
   let bytes = jsonBytes(data);
   if (bytes <= maxBytes) return;
   const blind = data.blind_spots;
   const truncated = new Set();
-  const groups = [
-    { owner: data, key: 'code_changes', canOmit: true },
-    { owner: data, key: 'other_files' },
-    { owner: data.test_changes, key: 'diff_excerpts' },
-  ];
-  const entries = groups.flatMap(group => {
-    const changes = group.owner[group.key];
-    group.remaining = changes.length;
-    return changes.map((change, index) => ({ group, index, change, bytes: jsonBytes(change) }));
-  });
-
-  for (const entry of entries.sort((left, right) => right.bytes - left.bytes)) {
-    if (bytes <= maxBytes) break;
-    const { group, index, change } = entry;
-    let minimum;
-    let hasDetails = true;
-    if (change.deleted_file) {
-      const { removed_symbols, ...metadata } = change;
-      minimum = metadata;
-      hasDetails = removed_symbols.length > 0;
-    } else if (!group.canOmit) {
-      if (!change.hunks) continue;
-      const { hunks, ...metadata } = change;
-      minimum = metadata;
-      hasDetails = hunks.length > 0;
+  const recordTruncation = path => {
+    if (!truncated.has(path)) {
+      bytes += jsonBytes(path) + (truncated.size ? 1 : 0);
+      truncated.add(path);
     }
-
-    if (hasDetails && !truncated.has(change.path)) {
-      bytes += jsonBytes(change.path) + (truncated.size ? 1 : 0);
-      truncated.add(change.path);
-    }
-    if (hasDetails && !blind.large_diff) {
+    if (!blind.large_diff) {
       blind.large_diff = true;
       bytes -= 1;
     }
-    const separator = group.remaining > 1 ? 1 : 0;
-    const available = maxBytes - bytes + entry.bytes;
-    const fitted = fitChange(change, available);
-    const replacement = fitted?.hunks.length ? fitted : (minimum ?? fitted);
-    if (replacement) {
-      bytes += jsonBytes(replacement) - entry.bytes;
-    } else {
-      bytes -= entry.bytes + separator;
-      group.remaining -= 1;
+  };
+
+  const trimHunks = (changes, keepEmptyHunks) => {
+    if (bytes <= maxBytes) return;
+    const entries = changes
+      .map((change, index) => ({ change, index, size: jsonBytes(change.hunks ?? []) }))
+      .filter(({ change }) => change.hunks?.length > 0)
+      .sort((left, right) => right.size - left.size);
+    for (const { change, index } of entries) {
+      if (bytes <= maxBytes) break;
+      const previousBytes = jsonBytes(change);
+      recordTruncation(change.path);
+      const fitted = fitChange(change, maxBytes - bytes + previousBytes);
+      if (!keepEmptyHunks && !fitted.hunks.length) delete fitted.hunks;
+      bytes += jsonBytes(fitted) - previousBytes;
+      changes[index] = fitted;
     }
-    group.owner[group.key][index] = replacement;
+  };
+
+  const bodies = [
+    ...Object.values(data.original_commit_details).map(entry => ({ entry, key: 'body' })),
+    ...(data.resolved_issues ?? []).map(entry => ({ entry, key: 'body_excerpt' })),
+  ].filter(({ entry, key }) => key in entry)
+    .map(({ entry, key }) => ({ entry, key, size: jsonBytes({ [key]: entry[key] }) - 1 }))
+    .sort((left, right) => right.size - left.size);
+  for (const { entry, key, size } of bodies) {
+    if (bytes <= maxBytes) break;
+    delete entry[key];
+    bytes -= size;
   }
 
-  for (const { owner, key } of groups) owner[key] = owner[key].filter(Boolean);
+  trimHunks(data.other_files, false);
+  trimHunks(data.test_changes.diff_excerpts, false);
+  if (bytes > maxBytes) {
+    const deleted = data.code_changes.filter(change => change.deleted_file);
+    for (const [key, keep] of [['removed_symbols', 0], ['original_commits', 2]]) {
+      const entries = deleted.filter(change => change[key].length > keep)
+        .map(change => ({ change, size: jsonBytes(change[key]) }))
+        .sort((left, right) => right.size - left.size);
+      for (const { change } of entries) {
+        if (bytes <= maxBytes) break;
+        const previousBytes = jsonBytes(change);
+        recordTruncation(change.path);
+        if (keep) change[key] = change[key].slice(0, keep);
+        else delete change[key];
+        bytes += jsonBytes(change) - previousBytes;
+      }
+    }
+    trimHunks(data.code_changes, true);
+  }
   blind.truncated_files = [...truncated];
   if (jsonBytes(data) > maxBytes) blind.budget_exceeded = true;
 }
@@ -241,13 +304,16 @@ function fileExcerpt(file, diff, stats, blamed) {
   return excerpt;
 }
 
-export function extractAuditData({ repo, range, claim, prTitle, prBody, rulesFile, maxJsonBytes = 45000 }) {
+export function extractAuditData({
+  repo, range, claim, prTitle, prBody, rulesFile, maxJsonBytes = 45000, resolveIssues = false,
+}) {
   if (!Number.isSafeInteger(maxJsonBytes) || maxJsonBytes < 1) throw new Error('maxJsonBytes must be a positive integer');
 
   const root = repositoryRoot(repo);
   const { base, head, diffExpr } = resolveRange(root, range);
   const files = diffNameStatus(root, diffExpr);
   const stats = diffNumstat(root, diffExpr);
+  const commits = logCommits(root, diffExpr);
   const explicitRulesPath = rulesFile === undefined ? undefined : relative(root, resolve(rulesFile)).split(sep).join('/');
   const modifiedRuleFiles = [...new Set(files.flatMap(({ path, old_path: oldPath }) =>
     [path, oldPath].filter(candidate => candidate !== undefined &&
@@ -260,7 +326,9 @@ export function extractAuditData({ repo, range, claim, prTitle, prBody, rulesFil
     resolved_head: head,
     claimed_intent: {
       pr_title: prTitle ?? null, pr_body: prBody ?? null, claim: claim ?? null,
-      commit_subjects: logSubjects(root, diffExpr),
+      commit_subjects: commits.map(({ summary }) => summary),
+      commit_bodies: commits.filter(({ body }) => body).slice(0, 10)
+        .map(commit => ({ ...commit, body: excerpt(commit.body, 400) })),
     },
     project_rules: readRules(root, base, rulesFile),
     summary: {
@@ -276,6 +344,7 @@ export function extractAuditData({ repo, range, claim, prTitle, prBody, rulesFil
     blind_spots: {
       binary_files: [], renamed_files: [], truncated_files: [], di_or_reflection_hints: [], large_diff: false,
       blame_failures: [], rules_modified: modifiedRuleFiles.length > 0, modified_rule_files: modifiedRuleFiles,
+      empty_diff: files.length === 0, reversed_range: base !== head && isAncestor(root, head, base),
     },
   };
   const { summary, contracts, code_changes: codeChanges, test_changes: tests, blind_spots: blind } = data;
@@ -336,6 +405,8 @@ export function extractAuditData({ repo, range, claim, prTitle, prBody, rulesFil
   }
   tests.zero_test_changes = tests.files.length === 0;
   blind.large_diff = files.length >= 50 || summary.total_added_lines + summary.total_removed_lines >= 1000;
-  limitChanges(data, maxJsonBytes);
+  data.original_commit_details = collectOriginalCommitDetails(data);
+  if (resolveIssues) resolveOriginalIssues(data);
+  fitToBudget(data, maxJsonBytes);
   return data;
 }
