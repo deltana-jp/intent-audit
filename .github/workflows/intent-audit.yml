@@ -60,15 +60,16 @@ jobs:
           node -e '
             const { execFileSync } = require("node:child_process");
             const fs = require("node:fs");
-            const fitBytes = (value, maxBytes) => {
+            const fitJsonBytes = (value, maxBytes) => {
               const text = value ?? "";
-              if (Buffer.byteLength(text) <= maxBytes) return text;
-              const suffix = "\n...(truncated to fit CLI argument limit)";
-              const limit = maxBytes - Buffer.byteLength(suffix);
+              if (Buffer.byteLength(JSON.stringify(text)) <= maxBytes) return text;
+              const suffix = "\n...(truncated to preserve diff budget)";
+              const suffixBytes = Buffer.byteLength(JSON.stringify(suffix)) - 2;
+              const limit = maxBytes - suffixBytes;
               let out = "";
-              let bytes = 0;
+              let bytes = 2;
               for (const ch of text) {
-                const len = Buffer.byteLength(ch);
+                const len = Buffer.byteLength(JSON.stringify(ch)) - 2;
                 if (bytes + len > limit) break;
                 out += ch;
                 bytes += len;
@@ -81,8 +82,8 @@ jobs:
             const args = [
               "./bin/intent-audit.mjs",
               range,
-              `--pr-title=${fitBytes(pr.title, 16384)}`,
-              `--pr-body=${fitBytes(pr.body, 65536)}`,
+              `--pr-title=${fitJsonBytes(pr.title, 1000)}`,
+              `--pr-body=${fitJsonBytes(pr.body, 8000)}`,
               "--runner", "api",
               "--provider", "anthropic",
               "--resolve-issues",
@@ -102,12 +103,25 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          LIVE_PR=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '"\(.base.sha) \(.head.sha)"')
-          read -r LIVE_BASE LIVE_HEAD <<< "$LIVE_PR"
-          if [ "$LIVE_HEAD" != "$HEAD_SHA" ]; then
-            echo "PR head changed (${HEAD_SHA} -> ${LIVE_HEAD}); skipping stale comment update."
-            exit 0
-          fi
+          gh api "repos/${REPO}/pulls/${PR_NUMBER}" > /tmp/intent-audit-live-pr.json
+          LIVE_BASE=$(node -e '
+            const fs = require("node:fs");
+            const live = JSON.parse(fs.readFileSync("/tmp/intent-audit-live-pr.json", "utf8"));
+            const event = JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH, "utf8")).pull_request;
+            if (live.head.sha !== process.env.HEAD_SHA) {
+              console.error(`PR head changed (${process.env.HEAD_SHA} -> ${live.head.sha}); skipping stale comment update.`);
+              process.exit(10);
+            }
+            if ((live.title ?? "") !== (event.title ?? "") || (live.body ?? "") !== (event.body ?? "")) {
+              console.error("PR title or body changed since this run started; skipping stale comment update.");
+              process.exit(10);
+            }
+            process.stdout.write(live.base.sha);
+          ') || {
+            STATUS=$?
+            [ "$STATUS" -eq 10 ] && exit 0
+            exit "$STATUS"
+          }
           AUDITED_MERGE_BASE=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
           if [ "$LIVE_BASE" != "$BASE_SHA" ]; then
             git cat-file -e "${LIVE_BASE}^{commit}" 2>/dev/null || git fetch --no-tags origin "$LIVE_BASE"
