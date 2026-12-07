@@ -29,10 +29,11 @@ jobs:
             echo "available=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Checkout repository
+      - name: Checkout base commit
         if: steps.key.outputs.available == 'true'
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
 
       - name: Setup Node.js
@@ -52,12 +53,9 @@ jobs:
         run: |
           set -euo pipefail
           git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE_SHA"
-          git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "$HEAD_SHA"
-          RUNNER_DIR=$(mktemp -d)
-          trap 'rm -rf "$RUNNER_DIR"' EXIT
-          git archive "$BASE_SHA" bin src package.json | tar -x -C "$RUNNER_DIR"
-          node "$RUNNER_DIR/bin/intent-audit.mjs" \
-            --repo "$PWD" \
+          git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "$HEAD_SHA" || git fetch --no-tags origin "refs/pull/${PR_NUMBER}/head"
+          node ./bin/intent-audit.mjs \
+            "${BASE_SHA}...${HEAD_SHA}" \
             --gh-pr "$PR_NUMBER" \
             --runner api \
             --provider anthropic \
@@ -70,18 +68,23 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           node -e '
             const fs = require("node:fs");
             const marker = "<!-- intent-audit -->";
+            const range = `${process.env.BASE_SHA.slice(0, 7)}...${process.env.HEAD_SHA.slice(0, 7)}`;
+            const header = `${marker}\n## intent-audit\n\n_Audited \`${range}\` ([workflow run](${process.env.RUN_URL}))_\n\n`;
             const raw = fs.readFileSync("/tmp/intent-audit.md", "utf8").trim();
             const chars = Array.from(raw);
             const limit = 60000;
             const body = chars.length > limit
               ? chars.slice(0, limit).join("") + "\n\n...(GitHub コメント上限のため省略)"
               : raw;
-            fs.writeFileSync("/tmp/intent-audit-comment.md", `${marker}\n## intent-audit\n\n${body}\n`);
+            fs.writeFileSync("/tmp/intent-audit-comment.md", `${header}${body}\n`);
           '
           COMMENT_IDS=$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
             --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- intent-audit -->"))) | .id')
