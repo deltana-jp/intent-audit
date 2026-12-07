@@ -1,0 +1,329 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { constants, accessSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join, resolve } from 'node:path';
+import test from 'node:test';
+import { extractAuditData } from '../src/extract.mjs';
+
+function setup(t) {
+  const repo = mkdtempSync(join(tmpdir(), 'intent-audit-extract-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, {
+    cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    env: {
+      ...process.env, GIT_AUTHOR_DATE: '2024-03-02T10:00:00Z', GIT_COMMITTER_DATE: '2024-03-02T10:00:00Z',
+    },
+  }).trim();
+  const write = (path, content) => {
+    const file = join(repo, path);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, content);
+  };
+  const commit = subject => {
+    git('add', '-A');
+    git('commit', '-m', subject);
+    return git('rev-parse', 'HEAD');
+  };
+  git('init', '-b', 'main');
+  git('config', 'user.email', 'test@example.invalid');
+  git('config', 'user.name', 'Intent Audit Tests');
+  git('config', 'commit.gpgsign', 'false');
+  return { repo, git, write, commit };
+}
+
+test('extracts structured contracts, removed intent, test revisions and blind spots from real Git history', t => {
+  const { repo, write, commit } = setup(t);
+  write('src/Feature.kt', '@Module\nclass Feature {\n  fun open() = "offline"\n  fun close() = "local"\n}\n');
+  write('src/Legacy.kt', 'interface Legacy\nobject OldProvider\nfun restore() = Unit\n');
+  write('src/empty.js', '');
+  write('src/layout.xml', '<View android:id="@+id/legacyLabel" />\n');
+  write('src/rename old[1].js', 'export function renamed() { return "stable"; }\n');
+  write('src/tab\tfile.js', 'export function tab() {}\n');
+  write('src/test/kotlin/FeatureTest.kt', 'assertEquals("offline", open())\n');
+  write('tests/obsolete.test.mjs', 'assert.ok(true)\n');
+  write('app/src/main/res/values-ja/strings.xml', '<resources><string name="label">旧</string></resources>\n');
+  write('package.json', '{"version":"1","scripts":{"test":"node --test"}}\n');
+  write('.github/workflows/ci.yaml', 'run: npm test\n');
+  write('assets/logo.bin', Buffer.from([0, 1, 2]));
+  const original = commit('Keep an offline fallback');
+
+  write('src/Legacy.kt', 'interface Legacy\nobject OldProvider\nfun restore() = Unit\nfun reset() = Unit\n');
+  const base = commit('Allow resetting the fallback');
+
+  write('src/Feature.kt', '@Binds\nclass Feature {\n  fun open() = Class.forName("online")\n  fun close() = "remote"\n}\n');
+  for (const path of ['src/Legacy.kt', 'src/layout.xml', 'src/empty.js', 'tests/obsolete.test.mjs']) {
+    rmSync(join(repo, path));
+  }
+  renameSync(join(repo, 'src/rename old[1].js'), join(repo, 'src/rename new[1].js'));
+  write('src/tab\tfile.js', 'export function tab() { return 2; }\n');
+  write('src/test/kotlin/FeatureTest.kt', 'assertEquals("online", open())\n');
+  write('tests/new.test.mjs', 'assert.ok(newTest())\n');
+  write('app/src/main/res/values-ja/strings.xml', '<resources><string name="label">新</string></resources>\n');
+  write('package.json', '{"version":"2","scripts":{"test":"node --test"}}\n');
+  write('.github/workflows/ci.yaml', 'run: npm ci\nrun: npm test\n');
+  write('assets/logo.bin', Buffer.from([0, 4, 5]));
+  write('README.md', '# New\n');
+  const head = commit('Update label');
+  write('.intent-audit.md', 'あ'.repeat(4005));
+
+  const args = { repo, range: 'HEAD~1..HEAD', claim: '画面表示だけ変更', prTitle: 'Label', prBody: 'One line' };
+  const data = extractAuditData(args);
+  assert.deepEqual(data, extractAuditData(args));
+  assert.equal(data.resolved_base, base);
+  assert.equal(data.resolved_head, head);
+  assert.deepEqual(data.claimed_intent, {
+    claim: '画面表示だけ変更', pr_title: 'Label', pr_body: 'One line', commit_subjects: ['Update label'],
+  });
+  assert.equal(data.project_rules, null);
+  assert.deepEqual(data.summary, {
+    files_by_kind: {
+      manifest: 0, gradle: 0, strings: 1, package_manifest: 1, workflow: 1, main_code: 6, test_code: 3,
+      docs: 1, other: 1,
+    },
+    total_files: 14, total_added_lines: 10, total_removed_lines: 13,
+  });
+  assert.deepEqual(data.contracts.strings[0].changes, [
+    { name: 'label', status: 'changed', old: '旧', new: '新' },
+  ]);
+  assert.deepEqual(data.contracts.package_manifest[0].version, { old: '1', new: '2' });
+  assert.deepEqual(data.contracts.workflows[0].added, ['run: npm ci']);
+
+  const changes = new Map(data.code_changes.map(change => [change.path, change]));
+  const feature = changes.get('src/Feature.kt');
+  assert.equal(feature.hunks.length, 2);
+  assert.deepEqual(feature.hunks[1].removed, ['  fun open() = "offline"', '  fun close() = "local"']);
+  assert.deepEqual(feature.hunks[1].original_commits, [
+    { sha: original, date: '2024-03-02', summary: 'Keep an offline fallback' },
+  ]);
+  assert.ok(changes.get('src/tab\tfile.js').hunks[0].original_commits.length);
+  assert.deepEqual(changes.get('src/Legacy.kt'), {
+    path: 'src/Legacy.kt', status: 'D', deleted_file: true, line_count: 4,
+    removed_symbols: ['Legacy', 'OldProvider', 'restore', 'reset'],
+    original_commits: [
+      { sha: original, date: '2024-03-02', summary: 'Keep an offline fallback' },
+      { sha: base, date: '2024-03-02', summary: 'Allow resetting the fallback' },
+    ],
+  });
+  assert.deepEqual(changes.get('src/layout.xml').removed_symbols, ['legacyLabel']);
+  assert.equal(changes.get('src/empty.js').line_count, 0);
+  const { diff_excerpts: testExcerpts, ...testSummary } = data.test_changes;
+  assert.deepEqual(testSummary, {
+    files: ['src/test/kotlin/FeatureTest.kt', 'tests/new.test.mjs', 'tests/obsolete.test.mjs'],
+    added_lines: 2, removed_lines: 2,
+    tests_deleted_or_modified: ['src/test/kotlin/FeatureTest.kt', 'tests/obsolete.test.mjs'],
+    zero_test_changes: false,
+  });
+  assert.deepEqual(testExcerpts.map(({ path, status, hunks }) => [path, status, hunks[0].removed, hunks[0].added]), [
+    ['src/test/kotlin/FeatureTest.kt', 'M', ['assertEquals("offline", open())'], ['assertEquals("online", open())']],
+    ['tests/new.test.mjs', 'A', [], ['assert.ok(newTest())']],
+    ['tests/obsolete.test.mjs', 'D', ['assert.ok(true)'], []],
+  ]);
+  assert.deepEqual(data.other_files, [
+    { path: 'README.md', status: 'A', kind: 'docs', added_lines: 1, removed_lines: 0,
+      hunks: [{ header: '@@ -0,0 +1 @@', removed: [], added: ['# New'] }] },
+    { path: 'assets/logo.bin', status: 'M', kind: 'other', added_lines: 0, removed_lines: 0 },
+  ]);
+  assert.deepEqual(data.blind_spots, {
+    binary_files: ['assets/logo.bin'],
+    renamed_files: [{ path: 'src/rename new[1].js', old_path: 'src/rename old[1].js', status: 'R100' }],
+    truncated_files: [],
+    di_or_reflection_hints: [{ path: 'src/Feature.kt', hints: ['@Binds', '@Module', 'Class.forName'] }],
+    large_diff: false,
+    blame_failures: [],
+    rules_modified: false,
+  });
+});
+
+test('three-dot ranges use the merge base and renamed hunks blame the original path', t => {
+  const { repo, git, write, commit } = setup(t);
+  const oldPath = 'src/[old].js';
+  const oldLines = Array.from({ length: 12 }, (_, index) => `const value${index} = "${'x'.repeat(30)}";`);
+  const baseContents = oldLines.join('\n') + '\n';
+  write(oldPath, baseContents);
+  const fork = commit('Original implementation');
+  git('branch', 'feature');
+  write('main-only.js', 'export const unrelated = true;\n');
+  const main = commit('Unrelated main work');
+  git('switch', 'feature');
+  const newPath = 'src/[new].js';
+  renameSync(join(repo, oldPath), join(repo, newPath));
+  write(newPath, baseContents.replace('const value2', 'const replacement'));
+  commit('Rename and adjust a line');
+
+  const threeDot = extractAuditData({ repo, range: 'main...feature' });
+  const twoDot = extractAuditData({ repo, range: 'main..feature' });
+  assert.equal(threeDot.resolved_base, fork);
+  assert.equal(twoDot.resolved_base, main);
+  assert.deepEqual(threeDot.claimed_intent.commit_subjects, ['Rename and adjust a line']);
+  assert.equal(threeDot.summary.total_files, 1);
+  assert.equal(twoDot.summary.total_files, 2);
+  assert.equal(threeDot.code_changes[0].old_path, oldPath);
+  assert.deepEqual(threeDot.code_changes[0].hunks[0].original_commits.map(item => item.sha), [fork]);
+  assert.equal(threeDot.test_changes.zero_test_changes, true);
+});
+
+test('contract entries keep unparsed changes at the correct line offsets in real Git diffs', t => {
+  const { repo, write, commit } = setup(t);
+  const fixtures = [
+    ['strings', 'app/res/values/strings.xml', '<resources>\n<string name="ui">stable</string>\n<plurals name="old" />\n</resources>\n'],
+    ['manifest', 'app/AndroidManifest.xml', '<manifest>\n<application />\n<uses-library android:name="old" />\n</manifest>\n'],
+    ['gradle', 'app/build.gradle', 'plugins {\n  id "stable"\n}\nprintln("old")\n'],
+    ['gradle', 'gradle/libs.versions.toml', '[versions]\nstable = "1"\n# old\n'],
+    ['package_manifest', 'package.json', '{\n  "version": "1",\n  "description": "old"\n}\n'],
+    ['package_manifest', 'extension/manifest.json', '{\n  "version": "1",\n  "description": "old"\n}\n'],
+  ];
+  for (const [, path, contents] of fixtures) write(path, contents);
+  commit('Before');
+  for (const [, path, contents] of fixtures) write(path, contents.replace('old', 'new'));
+  commit('After');
+  const { contracts } = extractAuditData({ repo, range: 'HEAD~1..HEAD' });
+  for (const [kind, path, contents] of fixtures) {
+    const entry = contracts[kind].find(file => file.path === path);
+    const line = contents.split('\n').find(line => line.includes('old'));
+    assert.deepEqual(entry.other_changes, { removed: [line], added: [line.replace('old', 'new')] }, path);
+  }
+});
+
+test('byte budget truncates larger code first and preserves all required evidence', t => {
+  const { repo, write, commit } = setup(t);
+  write('package.json', '{"version":"1"}\n');
+  write('src/large.js', 'const previous = true;\n');
+  commit('Before');
+  write('package.json', '{"version":"2"}\n');
+  write('src/large.js', [
+    'const hint = Class.forName("example");',
+    ...Array.from({ length: 20 }, (_, index) => `const line${index} = "${'意'.repeat(80)}";`),
+  ].join('\n') + '\n');
+  write('src/small.js', 'const small = true;\n');
+  commit('After');
+  const args = { repo, range: 'HEAD~1..HEAD', claim: '変更意図' };
+  const full = extractAuditData(args);
+  const clipped = extractAuditData({ ...args, maxJsonBytes: 1900 });
+  assert.ok(Buffer.byteLength(JSON.stringify(clipped)) <= 1900);
+  assert.deepEqual(clipped.blind_spots.truncated_files, ['src/large.js']);
+  assert.equal(clipped.blind_spots.large_diff, true);
+  assert.ok(clipped.code_changes[0].hunks[0].added.length > 0);
+  assert.ok(clipped.code_changes[0].hunks[0].added.length < full.code_changes[0].hunks[0].added.length);
+  assert.deepEqual(clipped.code_changes[1], full.code_changes[1]);
+  assert.deepEqual(clipped.blind_spots.di_or_reflection_hints, full.blind_spots.di_or_reflection_hints);
+  const tooSmall = extractAuditData({ ...args, maxJsonBytes: 1 });
+  assert.deepEqual(tooSmall.blind_spots.truncated_files, ['src/large.js', 'src/small.js']);
+  assert.deepEqual(tooSmall.code_changes, []);
+  assert.equal(tooSmall.blind_spots.budget_exceeded, true);
+  for (const key of ['contracts', 'claimed_intent', 'test_changes', 'summary']) {
+    assert.deepEqual(clipped[key], full[key]);
+    assert.deepEqual(tooSmall[key], full[key]);
+  }
+});
+
+test('classifies source under docs and preserves test, docs and other evidence under budget pressure', t => {
+  const { repo, write, commit } = setup(t);
+  write('src/docs/Foo.kt', 'class Foo\n');
+  write('src/Removed.kt', Array.from({ length: 50 }, (_, i) => `class RemovedSymbol${i}`).join('\n') + '\n');
+  write('tests/FeatureTest.kt', 'assertEquals(1, result)\n');
+  write('tests/example.test.js', 'it("works", check);\n');
+  write('docs/notes.txt', 'before\n');
+  write('local.config', 'flag=off\n');
+  const base = commit('Establish behavior');
+  write('src/docs/Foo.kt', 'class UpdatedFoo\n');
+  rmSync(join(repo, 'src/Removed.kt'));
+  write('tests/FeatureTest.kt', '@Ignore\nassertEquals(2, result)\n');
+  write('tests/example.test.js', 'it.skip("works", check);\nxit("old", check);\nxtest("new", check);\n');
+  write('docs/notes.txt', `after ${'長'.repeat(1000)}\n`);
+  write('local.config', `flag=${'x'.repeat(1000)}\n`);
+  commit('Change behavior');
+  const args = { repo, range: 'HEAD~1..HEAD' };
+  const full = extractAuditData(args);
+  assert.deepEqual(full.code_changes.map(({ path }) => path), ['src/Removed.kt', 'src/docs/Foo.kt']);
+  assert.equal(full.summary.files_by_kind.main_code, 2);
+  assert.equal(full.code_changes[0].removed_symbols.length, 50);
+  assert.deepEqual(full.test_changes.diff_excerpts.flatMap(({ hunks }) => hunks.flatMap(({ added }) => added)),
+    ['@Ignore', 'assertEquals(2, result)', 'it.skip("works", check);', 'xit("old", check);', 'xtest("new", check);']);
+  assert.match(full.other_files.find(file => file.kind === 'docs').hunks[0].added[0], /^after /);
+  assert.match(full.other_files.find(file => file.kind === 'other').hunks[0].added[0], /^flag=/);
+  const clipped = extractAuditData({ ...args, maxJsonBytes: 1800 });
+  assert.ok(Buffer.byteLength(JSON.stringify(clipped)) <= 1800);
+  assert.equal(clipped.blind_spots.budget_exceeded, undefined);
+  assert.ok(clipped.blind_spots.truncated_files.includes('docs/notes.txt'));
+  const tiny = extractAuditData({ ...args, maxJsonBytes: 1 });
+  assert.equal(tiny.blind_spots.budget_exceeded, true);
+  assert.deepEqual(tiny.code_changes, [{
+    path: 'src/Removed.kt', status: 'D', deleted_file: true, line_count: 50,
+    original_commits: [{ sha: base, date: '2024-03-02', summary: 'Establish behavior' }],
+  }]);
+  assert.deepEqual(tiny.other_files, full.other_files.map(({ hunks, ...file }) => file));
+  assert.deepEqual(tiny.test_changes.diff_excerpts, full.test_changes.diff_excerpts.map(({ hunks, ...file }) => file));
+});
+
+test('reads rules from the resolved merge base and reports rules changed in the range', t => {
+  const { repo, git, write, commit } = setup(t);
+  write('.intent-audit.md', '基'.repeat(4005));
+  const base = commit('Set rules');
+  git('branch', 'feature');
+  write('.intent-audit.md', 'Main rules');
+  commit('Update main rules');
+  git('switch', 'feature');
+  write('.intent-audit.md', 'PR rules');
+  commit('Change rules in PR');
+  write('.intent-audit.md', 'Worktree rules');
+  const args = { repo, range: 'main...feature' };
+  const data = extractAuditData(args);
+  assert.equal(data.resolved_base, base);
+  assert.equal(data.project_rules, '基'.repeat(4000));
+  assert.equal(data.blind_spots.rules_modified, true);
+  assert.deepEqual(data.other_files[0].hunks[0].added, ['PR rules']);
+  const explicit = extractAuditData({ ...args, rulesFile: join(repo, '.intent-audit.md') });
+  assert.equal(explicit.project_rules, 'Worktree rules');
+  assert.equal(explicit.blind_spots.rules_modified, true);
+});
+
+test('blame failures are recorded for modified and deleted files while other Git evidence is retained', t => {
+  const { repo, write, commit } = setup(t);
+  for (const path of ['deleted.js', 'modified.js', 'ok.js']) write(path, 'function old() {}\n');
+  const base = commit('Before');
+  rmSync(join(repo, 'deleted.js'));
+  for (const path of ['modified.js', 'ok.js']) write(path, 'function updated() {}\n');
+  commit('After');
+
+  const path = process.env.PATH;
+  const realGit = path.split(delimiter).map(dir => resolve(dir, 'git')).find(candidate => {
+    try {
+      accessSync(candidate, constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  assert.ok(realGit);
+  const binDir = join(repo, 'stubs');
+  mkdirSync(binDir);
+  const stub = join(binDir, 'git');
+  writeFileSync(stub, `#!${process.execPath}
+    const { spawnSync } = require('node:child_process');
+    const args = process.argv.slice(2);
+    const command = args[3];
+    const path = args.at(-1);
+    if (command === 'log' && !args.includes('--no-show-signature')) process.exit(13);
+    if (command === 'blame') {
+      if (!args.includes('--no-textconv')) process.exit(14);
+      if (path !== 'ok.js') {
+        require('node:fs').writeSync(2, 'blame fixture failure for ' + path + '\\n');
+        process.exit(1);
+      }
+    }
+    process.exit(spawnSync(${JSON.stringify(realGit)}, args, { stdio: 'inherit' }).status);
+  `, { mode: 0o755 });
+  process.env.PATH = binDir + delimiter + path;
+  t.after(() => { process.env.PATH = path; });
+  const data = extractAuditData({ repo, range: 'HEAD~1..HEAD' });
+  assert.deepEqual(data.blind_spots.blame_failures, [
+    { path: 'deleted.js', reason: 'git blame: blame fixture failure for deleted.js' },
+    { path: 'modified.js', reason: 'git blame: blame fixture failure for modified.js' },
+  ]);
+  const [deleted, modified, ok] = data.code_changes;
+  assert.deepEqual(deleted.original_commits, []);
+  assert.deepEqual(modified.hunks[0].original_commits, []);
+  assert.deepEqual(ok.hunks[0].original_commits.map(({ sha }) => sha), [base]);
+  assert.deepEqual(data.claimed_intent.commit_subjects, ['After']);
+});
