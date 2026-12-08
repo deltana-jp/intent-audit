@@ -107,6 +107,7 @@ function codeChange(repo, base, file, diff, binary, blameFailures) {
         removed_symbols: removedSymbols(lines),
         original_commits: lines.length
           ? recordBlame(blameFailures, path, () => blameFileTopCommits(repo, base, path, 5)) : [],
+        ...(lines.length ? { hunks: [{ header: `@@ -1,${lines.length} +0,0 @@`, removed: lines, added: [] }] } : {}),
       },
       hints: reflectionHints(lines),
     };
@@ -201,10 +202,11 @@ function keepHunkLines(hunks, lineCount) {
   const result = [];
   for (const hunk of hunks) {
     if (!lineCount) break;
-    const removed = hunk.removed.slice(0, lineCount);
-    lineCount -= removed.length;
-    const added = hunk.added.slice(0, lineCount);
-    lineCount -= added.length;
+    const half = Math.floor(lineCount / 2);
+    const removedCount = Math.min(hunk.removed.length, Math.max(lineCount - half, lineCount - hunk.added.length));
+    const removed = hunk.removed.slice(0, removedCount);
+    const added = hunk.added.slice(0, lineCount - removed.length);
+    lineCount -= removed.length + added.length;
     result.push({ ...hunk, removed, added });
   }
   return result;
@@ -245,11 +247,11 @@ function fitToBudget(data, maxBytes) {
     }
   };
 
-  const trimHunks = (changes, keepEmptyHunks) => {
+  const trimHunks = (changes, keepEmptyHunks, include = () => true) => {
     if (bytes <= maxBytes) return;
     const entries = changes
       .map((change, index) => ({ change, index, size: jsonBytes(change.hunks ?? []) }))
-      .filter(({ change }) => change.hunks?.length > 0)
+      .filter(({ change }) => change.hunks?.length > 0 && include(change))
       .sort((left, right) => right.size - left.size);
     for (const { change, index } of entries) {
       if (bytes <= maxBytes) break;
@@ -261,6 +263,8 @@ function fitToBudget(data, maxBytes) {
       changes[index] = fitted;
     }
   };
+
+  trimHunks(data.code_changes, false, change => change.deleted_file);
 
   const bodies = [
     ...Object.values(data.original_commit_details).map(entry => ({ entry, key: 'body' })),
@@ -291,7 +295,7 @@ function fitToBudget(data, maxBytes) {
         bytes += jsonBytes(change) - previousBytes;
       }
     }
-    trimHunks(data.code_changes, true);
+    trimHunks(data.code_changes, true, change => !change.deleted_file);
   }
   blind.truncated_files = [...truncated];
   if (jsonBytes(data) > maxBytes) blind.budget_exceeded = true;

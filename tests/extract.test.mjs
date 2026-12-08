@@ -38,6 +38,7 @@ test('extracts structured contracts, removed intent, test revisions and blind sp
   write('src/Feature.kt', '@Module\nclass Feature {\n  fun open() = "offline"\n  fun close() = "local"\n}\n');
   write('src/Legacy.kt', 'interface Legacy\nobject OldProvider\nfun restore() = Unit\n');
   write('src/empty.js', '');
+  write('src/binary.js', Buffer.from([0, 1, 2]));
   write('src/layout.xml', '<View android:id="@+id/legacyLabel" />\n');
   write('src/rename old[1].js', 'export function renamed() { return "stable"; }\n');
   write('src/tab\tfile.js', 'export function tab() {}\n');
@@ -54,7 +55,7 @@ test('extracts structured contracts, removed intent, test revisions and blind sp
   const base = commit('Allow resetting the fallback');
 
   write('src/Feature.kt', '@Binds\nclass Feature {\n  fun open() = Class.forName("online")\n  fun close() = "remote"\n}\n');
-  for (const path of ['src/Legacy.kt', 'src/layout.xml', 'src/empty.js', 'tests/obsolete.test.mjs']) {
+  for (const path of ['src/Legacy.kt', 'src/layout.xml', 'src/empty.js', 'src/binary.js', 'tests/obsolete.test.mjs']) {
     rmSync(join(repo, path));
   }
   renameSync(join(repo, 'src/rename old[1].js'), join(repo, 'src/rename new[1].js'));
@@ -81,10 +82,10 @@ test('extracts structured contracts, removed intent, test revisions and blind sp
   assert.equal(data.project_rules, null);
   assert.deepEqual(data.summary, {
     files_by_kind: {
-      manifest: 0, gradle: 0, strings: 1, package_manifest: 1, workflow: 1, main_code: 6, test_code: 4,
+      manifest: 0, gradle: 0, strings: 1, package_manifest: 1, workflow: 1, main_code: 7, test_code: 4,
       docs: 1, other: 1,
     },
-    total_files: 15, total_added_lines: 11, total_removed_lines: 13,
+    total_files: 16, total_added_lines: 11, total_removed_lines: 13,
   });
   assert.deepEqual(data.contracts.strings[0].changes, [
     { name: 'label', status: 'changed', old: '旧', new: '新' },
@@ -107,9 +108,17 @@ test('extracts structured contracts, removed intent, test revisions and blind sp
       { sha: original, date: '2024-03-02', summary: 'Keep an offline fallback' },
       { sha: base, date: '2024-03-02', summary: 'Allow resetting the fallback' },
     ],
+    hunks: [{
+      header: '@@ -1,4 +0,0 @@',
+      removed: ['interface Legacy', 'object OldProvider', 'fun restore() = Unit', 'fun reset() = Unit'],
+      added: [],
+    }],
   });
   assert.deepEqual(changes.get('src/layout.xml').removed_symbols, ['legacyLabel']);
   assert.equal(changes.get('src/empty.js').line_count, 0);
+  assert.equal(changes.get('src/empty.js').hunks, undefined);
+  assert.equal(changes.get('src/binary.js').line_count, null);
+  assert.equal(changes.get('src/binary.js').hunks, undefined);
   const { diff_excerpts: testExcerpts, ...testSummary } = data.test_changes;
   assert.deepEqual(testSummary, {
     files: ['src/test/kotlin/FeatureTest.kt', 'tests/append.test.mjs', 'tests/new.test.mjs', 'tests/obsolete.test.mjs'],
@@ -129,7 +138,7 @@ test('extracts structured contracts, removed intent, test revisions and blind sp
     { path: 'assets/logo.bin', status: 'M', kind: 'other', added_lines: 0, removed_lines: 0 },
   ]);
   assert.deepEqual(data.blind_spots, {
-    binary_files: ['assets/logo.bin'],
+    binary_files: ['assets/logo.bin', 'src/binary.js'],
     renamed_files: [{ path: 'src/rename new[1].js', old_path: 'src/rename old[1].js', status: 'R100' }],
     truncated_files: [],
     di_or_reflection_hints: [{ path: 'src/Feature.kt', hints: ['@Binds', '@Module', 'Class.forName'] }],
@@ -269,6 +278,47 @@ test('keeps the rename source when the budget cannot fit any code hunk', t => {
   ]);
   assert.deepEqual(tiny.blind_spots.truncated_files, ['new.js']);
   assert.equal(tiny.blind_spots.budget_exceeded, true);
+});
+
+test('keeps both sides of a replacement as the byte budget allows more lines', t => {
+  const { repo, write, commit } = setup(t);
+  const path = 'src/replacement.js';
+  const lines = (name, count) => Array.from({ length: count }, (_, i) => `const ${name}${i} = "${name.repeat(20)}";`);
+  const removed = lines('before', 5);
+  const added = lines('after', 9);
+  const separator = 'const unchanged = true;';
+  const moreRemoved = lines('oldValue', 6);
+  const fewerAdded = lines('newValue', 2);
+  write(path, [...removed, separator, ...moreRemoved].join('\n') + '\n');
+  commit('Before');
+  write(path, [...added, separator, ...fewerAdded].join('\n') + '\n');
+  commit('After');
+  const args = { repo, range: 'HEAD~1..HEAD' };
+  const expected = extractAuditData(args);
+  const [hunk, secondHunk] = expected.code_changes[0].hunks;
+  assert.equal(expected.code_changes[0].hunks.length, 2);
+  assert.deepEqual(hunk.removed, removed);
+  assert.deepEqual(hunk.added, added);
+  assert.deepEqual(secondHunk.removed, moreRemoved);
+  assert.deepEqual(secondHunk.added, fewerAdded);
+  expected.blind_spots.truncated_files = [path];
+  expected.blind_spots.large_diff = true;
+  const assertAtExpectedSize = () => {
+    const maxJsonBytes = Buffer.byteLength(JSON.stringify(expected));
+    assert.deepEqual(extractAuditData({ ...args, maxJsonBytes }), expected);
+  };
+  expected.code_changes[0].hunks = [hunk];
+  for (const [removedCount, addedCount] of [[1, 0], [1, 1], [2, 1], [2, 2], [5, 5], [5, 6], [5, 9]]) {
+    hunk.removed = removed.slice(0, removedCount);
+    hunk.added = added.slice(0, addedCount);
+    assertAtExpectedSize();
+  }
+  expected.code_changes[0].hunks.push(secondHunk);
+  for (const [removedCount, addedCount] of [[1, 0], [1, 1], [2, 1], [2, 2], [3, 2], [5, 2]]) {
+    secondHunk.removed = moreRemoved.slice(0, removedCount);
+    secondHunk.added = fewerAdded.slice(0, addedCount);
+    assertAtExpectedSize();
+  }
 });
 
 test('classifies source under docs and preserves test, docs and other evidence under budget pressure', t => {
@@ -523,20 +573,21 @@ test('keeps up to ten claimed bodies and extracts references from full original 
   });
 });
 
-test('budget cuts other and test hunks before deleted code details and surviving code', t => {
+test('budget cuts deleted code hunks before bodies, other and test hunks, deleted code details and surviving code', t => {
   const { repo, write, commit } = setup(t);
   write('app.js', 'const previous = true;\n');
+  write('AGENTS.md', 'Retain existing behavior\n');
   const lines = [];
   for (let index = 0; index < 4; index++) {
     for (let count = index; count < 4; count++) {
-      lines.push(`function removed${index}_${count}_${'longName'.repeat(12)}() {}\n`);
+      lines.push(`function removed${index}_${count}_${'longName'.repeat(12)}() {} // ${'長'.repeat(600)}\n`);
     }
     write('removed.js', lines.join(''));
     commit(`Add functions ${index}`, 'Rationale '.repeat(24));
   }
   rmSync(join(repo, 'removed.js'));
   write('app.js', `const current = "${'a'.repeat(5000)}";\n`);
-  write('a.md', 'x'.repeat(520) + '\n');
+  write('AGENTS.md', 'Document behavior changes\n');
   write('z.md', 'x'.repeat(620) + '\n');
   write('tests/a.js', 'x'.repeat(220) + '\n');
   write('tests/z.js', 'x'.repeat(320) + '\n');
@@ -544,19 +595,32 @@ test('budget cuts other and test hunks before deleted code details and surviving
   const args = { repo, range: 'HEAD~1..HEAD' };
   const full = extractAuditData(args);
   const expected = structuredClone(full);
-  for (const entry of Object.values(expected.original_commit_details)) delete entry.body;
   const deleted = expected.code_changes.find(change => change.deleted_file);
-  for (const file of [...expected.other_files, ...expected.test_changes.diff_excerpts]) delete file.hunks;
-  delete deleted.removed_symbols;
-  deleted.original_commits = deleted.original_commits.slice(0, 2);
-  const order = ['z.md', 'a.md', 'tests/z.js', 'tests/a.js', 'removed.js'];
-  expected.blind_spots.truncated_files = order;
+  expected.blind_spots.truncated_files = ['removed.js'];
   expected.blind_spots.large_diff = true;
-  const clipped = extractAuditData({ ...args, maxJsonBytes: Buffer.byteLength(JSON.stringify(expected)) });
-  assert.deepEqual(clipped, expected);
+  const extractAtExpectedSize = () => extractAuditData({ ...args, maxJsonBytes: Buffer.byteLength(JSON.stringify(expected)) });
+  assert.deepEqual(deleted.hunks, [{ header: '@@ -1,10 +0,0 @@', removed: lines.map(line => line.trimEnd()), added: [] }]);
+  assert.equal(deleted.original_commits.length, 4);
+  assert.ok(Object.values(expected.original_commit_details).every(entry => entry.body));
+  deleted.hunks[0].removed = deleted.hunks[0].removed.slice(0, 2);
+  assert.deepEqual(extractAtExpectedSize(), expected);
+  delete deleted.hunks;
+  assert.deepEqual(extractAtExpectedSize(), expected);
+  for (const entry of Object.values(expected.original_commit_details)) delete entry.body;
+  assert.deepEqual(extractAtExpectedSize(), expected);
+  const excerpts = [...expected.other_files, ...expected.test_changes.diff_excerpts];
+  for (const path of ['z.md', 'AGENTS.md', 'tests/z.js', 'tests/a.js']) {
+    delete excerpts.find(file => file.path === path).hunks;
+    expected.blind_spots.truncated_files.push(path);
+    assert.deepEqual(extractAtExpectedSize(), expected);
+  }
+  delete deleted.removed_symbols;
+  assert.deepEqual(extractAtExpectedSize(), expected);
+  deleted.original_commits = deleted.original_commits.slice(0, 2);
+  assert.deepEqual(extractAtExpectedSize(), expected);
   assert.deepEqual(deleted.original_commits.map(({ summary }) => summary), ['Add functions 0', 'Add functions 1']);
   const tiny = extractAuditData({ ...args, maxJsonBytes: 1 });
-  assert.deepEqual(tiny.blind_spots.truncated_files, [...order, 'app.js']);
+  assert.deepEqual(tiny.blind_spots.truncated_files, [...expected.blind_spots.truncated_files, 'app.js']);
   assert.equal(tiny.blind_spots.budget_exceeded, true);
   assert.deepEqual(tiny.code_changes, [{ path: 'app.js', status: 'M', hunks: [] }, deleted]);
 });
