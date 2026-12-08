@@ -1,7 +1,11 @@
 {
   "name": "intent-audit",
   "version": "0.2.0",
+  "description": "Git の差分と blame から、自己申告と実際の変更のズレを監査する CLI",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/deltana-jp/intent-audit",
   "type": "module",
+  "files": ["bin/", "src/"],
   "bin": { "intent-audit": "./bin/intent-audit.mjs" },
   "scripts": { "test": "node --test tests/*.test.mjs" },
   "engines": { "node": ">=20" }
