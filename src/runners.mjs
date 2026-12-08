@@ -48,11 +48,11 @@ async function runCommand(command, args, input) {
 const providers = {
   anthropic: {
     env: 'ANTHROPIC_API_KEY',
-    model: 'claude-haiku-5-5',
+    model: 'claude-opus-5-5',
     request: (model, prompt, key) => ({
       url: 'https://api.anthropic.com/v1/messages',
       headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
-      body: { model, max_tokens: 8192, messages: [{ role: 'user', content: prompt }] },
+      body: { model, max_tokens: 16384, messages: [{ role: 'user', content: prompt }] },
     }),
     truncated: result => result.stop_reason === 'max_tokens' ? result.stop_reason : null,
     output: result => result.content?.filter(part => part.type === 'text').map(part => part.text),

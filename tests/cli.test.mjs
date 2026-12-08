@@ -88,24 +88,24 @@ test('CLI reads claims and rules, writes JSON, and produces the fixed Japanese p
   const prompt = run(['--runner', 'prompt', '--claim', '表示の変更'], { cwd: repo });
   assert.equal(prompt.status, 0, prompt.stderr);
   assert.deepEqual(prompt.stdout.match(/^### .*$/gm), [
-    '### 🚨 確認が必要な判断',
-    '### ⚠️ 確認の死角',
+    '### 判断が必要な点',
+    '### 確認できていない点',
   ]);
   const [instructions, json] = prompt.stdout.split('監査 JSON\n');
   assert.match(instructions, /30秒.*25〜40行.*2セクション/);
   assert.match(instructions, /pr_title、pr_body、claim、commit_subjects、commit_bodies を合わせて開発者の説明として読み/);
   assert.match(instructions, /PR 本文やコミットメッセージに書かれている変更を、短い claim にないという理由だけで未説明として指摘しない/);
   assert.match(instructions, /truncated_files に含まれるファイルの差分は一部省略されているため、欠けた行を根拠に断定しない/);
-  const judgments = instructions.split('### 🚨 確認が必要な判断\n')[1].split('### ⚠️ 確認の死角')[0];
+  const judgments = instructions.split('### 判断が必要な点\n')[1].split('### 確認できていない点')[0];
   assert.match(judgments, /説明に反する変化（明示した約束・方針・ルールとの矛盾）を最優先/);
   assert.match(judgments, /説明済みでも project_rules や元コミット（original_commits）の意図と衝突する変化は取り上げて/);
   assert.match(judgments, /未説明の変化は、仕様・互換性・権限・契約・削除・テスト弱体化・ルール変更など、影響が大きいものに絞って.*単なる細部の省略は取り上げない/);
   assert.match(instructions, /論点ごとに1項目.*重要な順に最大5件程度/);
-  assert.match(judgments, /何が起きたか.*説明に反する変化か、説明済みでもルールや元コミットの意図と衝突する変化か、未説明の影響が大きい変化か/);
-  assert.match(instructions, /^- 影響・懸念$/m);
-  assert.match(instructions, /確認したい判断.*開発者や実装を担当した AI にそのまま渡せる具体的な質問を1〜2文/);
+  assert.match(judgments, /^- 変化（説明に反する変化か、説明済みでもルールや元コミットの意図と衝突する変化か、未説明の影響が大きい変化かを明示）$/m);
+  assert.match(instructions, /^- 影響$/m);
+  assert.match(instructions, /^- 質問（開発者や実装を担当した AI にそのまま渡せる具体的な質問を1〜2文）$/m);
   assert.match(instructions, /根拠.*ファイルパス、変更行や契約のキー.*original_commits がある場合に限り、SHA と要約を1行/);
-  assert.match(instructions, /上の判断項目に含めた内容は繰り返さず.*テスト変更が0件.*既存テストに改変・削除.*rules_modified が true.*modified_rule_files.*blind_spots は確認を妨げる項目だけ/);
+  assert.match(instructions, /上の項目と重ねずに.*テスト変更が0件.*既存テストに改変・削除.*rules_modified が true.*modified_rule_files.*blind_spots は確認を妨げる項目だけ/);
   assert.doesNotMatch(instructions, /申告どおりの変化|^### .*確認質問/m);
   assert.match(instructions, /pr_title、pr_body、claim、project_rules が null.*original_commits がない.*blind_spots の空項目.*書かない/);
   assert.match(instructions, /「特になし」の1行/);
@@ -293,18 +293,18 @@ test('CLI sends API requests with the selected provider and detects API keys', t
       const truncated = process.env.AUDIT_TEST_TRUNCATED;
       if (url === 'https://api.anthropic.com/v1/messages') {
         assert.equal(headers['x-api-key'], 'anthropic-test');
-        assert.equal(body.model, 'anthropic-model');
-        assert.equal(body.max_tokens, 8192);
-        assert.match(body.messages[0].content, /### 🚨 確認が必要な判断/);
+        assert.equal(body.model, process.env.AUDIT_TEST_ANTHROPIC_MODEL ?? 'anthropic-model');
+        assert.equal(body.max_tokens, 16384);
+        assert.match(body.messages[0].content, /### 判断が必要な点/);
         return Response.json({
           stop_reason: truncated ? 'max_tokens' : 'end_turn',
-          content: [{ type: 'text', text: 'anthropic audit' }],
+          content: [{ type: 'thinking', thinking: 'internal' }, { type: 'text', text: 'anthropic audit' }],
         });
       }
       if (url === 'https://api.openai.com/v1/responses') {
         assert.equal(headers.Authorization, 'Bearer openai-test');
         assert.equal(body.store, false);
-        assert.match(body.input, /### 🚨 確認が必要な判断/);
+        assert.match(body.input, /### 判断が必要な点/);
         return Response.json({
           status: truncated ? 'incomplete' : 'completed',
           output: [{ type: 'message', content: [{ type: 'output_text', text: 'openai audit' }] }],
@@ -312,7 +312,7 @@ test('CLI sends API requests with the selected provider and detects API keys', t
       }
       assert.equal(url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-model:generateContent');
       assert.equal(headers['x-goog-api-key'], 'gemini-test');
-      assert.match(body.contents[0].parts[0].text, /### 🚨 確認が必要な判断/);
+      assert.match(body.contents[0].parts[0].text, /### 判断が必要な点/);
       return Response.json({ candidates: [{
         finishReason: truncated ? 'MAX_TOKENS' : 'STOP',
         content: { parts: [{ text: 'gemini audit' }] },
@@ -323,6 +323,7 @@ test('CLI sends API requests with the selected provider and detects API keys', t
   for (const [args, keys, provider, reason] of [
     [['--provider', 'anthropic', '--model', 'anthropic-model'],
       { ANTHROPIC_API_KEY: 'anthropic-test' }, 'anthropic', 'max_tokens'],
+    [[], { ANTHROPIC_API_KEY: 'anthropic-test', AUDIT_TEST_ANTHROPIC_MODEL: 'claude-opus-5-5' }, 'anthropic', 'max_tokens'],
     [[], { OPENAI_API_KEY: 'openai-test' }, 'openai', 'incomplete'],
     [['--provider', 'gemini', '--model', 'models/gemini-model'],
       { OPENAI_API_KEY: 'unused', GEMINI_API_KEY: 'gemini-test' }, 'gemini', 'MAX_TOKENS'],
