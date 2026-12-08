@@ -19,7 +19,7 @@ npx github:deltana-jp/intent-audit main...HEAD
 npx github:deltana-jp/intent-audit --gh-pr <PR番号>
 ```
 
-`codex` CLI を使う場合は `--runner codex` を付けます。
+`codex` CLI を使う場合は `--runner codex` を付けます。npm 12 以降で `EALLOWGIT` エラーが出る場合は `npx --allow-git=all github:deltana-jp/intent-audit` を使うか、`git clone` して `node /path/to/intent-audit/bin/intent-audit.mjs` で実行してください。
 
 > [!NOTE]
 > `claude` / `codex` / `api` ランナーを実行すると、差分の抜粋（削除ファイルの本文を含む）・コミット本文・PR 情報・ルール・リポジトリパスを含む監査用プロンプトが、選択した LLM サービスへ渡ります。送信前に内容を確認したい場合は、LLM を呼ばない `--runner prompt`（または `--runner json`）を使ってください。
