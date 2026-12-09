@@ -1,4 +1,4 @@
-// unified diff（git diff --unified=0 の出力）を hunk ごとに読む。git を呼ばない純関数。
+// unified diff の解析と、ファイルの中身からの diff の組み立て。git は呼ばない。
 
 /**
  * diff を hunk の配列にする。各 hunk は見出し行（header）、変更前の開始行と行数（oldStart, oldCount）、
@@ -29,4 +29,23 @@ export function parseHunks(diff) {
     }
   }
   return hunks;
+}
+
+/** ファイルの中身を行の配列にする。末尾の改行の後ろの空行は含めない。中身がない（null・空文字列）なら空配列。 */
+export function fileLines(contents) {
+  if (!contents) return [];
+  const lines = contents.split('\n');
+  if (lines.at(-1) === '') lines.pop();
+  return lines;
+}
+
+/** before の全行を削除し after の全行を追加する、hunk 1つの diff（parseHunks で読める形）。 */
+export function wholeFileDiff(before, after) {
+  const removed = fileLines(before);
+  const added = fileLines(after);
+  return [
+    `@@ -${removed.length ? 1 : 0},${removed.length} +${added.length ? 1 : 0},${added.length} @@`,
+    ...removed.map(line => `-${line}`),
+    ...added.map(line => `+${line}`),
+  ].join('\n');
 }
