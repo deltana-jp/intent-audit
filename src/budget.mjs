@@ -74,11 +74,14 @@ class Budget {
   #data;
   #maxBytes;
   #bytes;
+  // truncated_files にあるパス。削るファイルが多いと、配列を毎回探すのは遅い。
+  #truncatedPaths;
 
   constructor(data, maxBytes) {
     this.#data = data;
     this.#maxBytes = maxBytes;
     this.#bytes = jsonBytes(data);
+    this.#truncatedPaths = new Set(data.blind_spots.truncated_files);
   }
 
   fits() {
@@ -143,10 +146,11 @@ class Budget {
   /** path を blind_spots.truncated_files に載せ、large_diff を立てる。それによる JSON の増減も数える。 */
   #recordTruncation(path) {
     const blind = this.#data.blind_spots;
-    if (!blind.truncated_files.includes(path)) {
+    if (!this.#truncatedPaths.has(path)) {
       // 2件目からは区切りのカンマも増える。
       this.#bytes += jsonBytes(path) + (blind.truncated_files.length ? 1 : 0);
       blind.truncated_files.push(path);
+      this.#truncatedPaths.add(path);
     }
     if (!blind.large_diff) {
       // false が true になって1バイト減る。
