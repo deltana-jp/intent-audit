@@ -1,10 +1,17 @@
+// 監査プロンプトを LLM に渡し、監査結果の文字列を受け取る。手元の claude / codex CLI か、各社の API を使う。
 import { execFile } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const defaultTimeout = 180_000;
+/** LLM を呼ぶ --runner の名前。 */
+export const llmRunners = ['claude', 'codex', 'api'];
 
+const DEFAULT_TIMEOUT_MS = 180_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+
+/** command に input を標準入力で渡して stdout を返す。timeout ミリ秒を過ぎたら SIGKILL で止める。 */
 function execRunner(command, args, input, cwd, timeout) {
   return new Promise((resolve, reject) => {
     const child = execFile(command, args, {
@@ -12,7 +19,7 @@ function execRunner(command, args, input, cwd, timeout) {
       timeout,
       killSignal: 'SIGKILL',
       encoding: 'utf8',
-      maxBuffer: 16 * 1024 * 1024,
+      maxBuffer: MAX_OUTPUT_BYTES,
       windowsHide: true,
     }, (error, stdout, stderr) => {
       if (!error) {
@@ -24,6 +31,7 @@ function execRunner(command, args, input, cwd, timeout) {
         : stderr.trim().split('\n')[0] || `process failed (${error.code ?? error.signal ?? 'unknown'})`;
       reject(new Error(`${command}: ${detail}`, { cause: error }));
     });
+    // 子プロセスが入力を読み切らずに終わっても、書き込みエラーで落ちないようにする。
     child.stdin.on('error', error => {
       if (error.code !== 'EPIPE' && error.code !== 'ERR_STREAM_DESTROYED') reject(error);
     });
@@ -31,10 +39,14 @@ function execRunner(command, args, input, cwd, timeout) {
   });
 }
 
+/**
+ * 空の一時ディレクトリを作業ディレクトリにして command を実行し、終わったら消す。
+ * タイムアウトは INTENT_AUDIT_TIMEOUT_MS（ミリ秒、既定は180秒）で変えられる。
+ */
 async function runCommand(command, args, input) {
   const configured = process.env.INTENT_AUDIT_TIMEOUT_MS;
-  const timeout = configured === undefined ? defaultTimeout : Number(configured);
-  if (!Number.isInteger(timeout) || timeout < 1 || timeout > 2_147_483_647) {
+  const timeout = configured === undefined ? DEFAULT_TIMEOUT_MS : Number(configured);
+  if (!Number.isInteger(timeout) || timeout < 1 || timeout > MAX_TIMEOUT_MS) {
     throw new Error('INTENT_AUDIT_TIMEOUT_MS must be an integer from 1 to 2147483647');
   }
   const cwd = mkdtempSync(join(tmpdir(), 'intent-audit-runner-'));
@@ -45,6 +57,10 @@ async function runCommand(command, args, input) {
   }
 }
 
+/**
+ * --runner api のプロバイダごとの設定。キーを読む環境変数、既定モデル、リクエストの組み立て、
+ * 応答の読み方（拒否されたか・途中で切れた理由・本文）。
+ */
 const providers = {
   anthropic: {
     env: 'ANTHROPIC_API_KEY',
@@ -59,7 +75,7 @@ const providers = {
       },
     }),
     refused: result => result.stop_reason === 'refusal',
-    truncated: result => result.stop_reason === 'max_tokens' ? result.stop_reason : null,
+    incompleteReason: result => result.stop_reason === 'max_tokens' ? result.stop_reason : null,
     output: result => result.content?.filter(part => part.type === 'text').map(part => part.text),
   },
   openai: {
@@ -70,7 +86,8 @@ const providers = {
       headers: { Authorization: `Bearer ${key}` },
       body: { model, input: prompt, store: false },
     }),
-    truncated: result => result.status === 'incomplete' ? (result.incomplete_details?.reason ?? result.status) : null,
+    incompleteReason: result => result.status === 'incomplete'
+      ? (result.incomplete_details?.reason ?? result.status) : null,
     output: result => result.output?.filter(item => item.type === 'message')
       .flatMap(item => item.content.filter(part => part.type === 'output_text').map(part => part.text)),
   },
@@ -78,17 +95,21 @@ const providers = {
     env: 'GEMINI_API_KEY',
     model: 'gemini-3.5-flash-lite',
     request: (model, prompt, key) => ({
-      url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model.replace(/^models\//, ''))}:generateContent`,
+      url: 'https://generativelanguage.googleapis.com/v1beta/models/'
+        + `${encodeURIComponent(model.replace(/^models\//, ''))}:generateContent`,
       headers: { 'x-goog-api-key': key },
       body: { contents: [{ role: 'user', parts: [{ text: prompt }] }] },
     }),
-    truncated: result => result.candidates?.[0]?.finishReason === 'MAX_TOKENS' ? 'MAX_TOKENS' : null,
+    incompleteReason: result => result.candidates?.[0]?.finishReason === 'MAX_TOKENS' ? 'MAX_TOKENS' : null,
     output: result => result.candidates?.[0]?.content?.parts?.filter(part => !part.thought).map(part => part.text),
   },
 };
 
+/** --provider に指定できる名前。--provider がないときは、この順に API キーがあるものを使う。 */
+export const providerNames = Object.keys(providers);
+
 async function runApi(prompt, model, provider) {
-  const name = provider ?? Object.keys(providers).find(candidate => process.env[providers[candidate].env]);
+  const name = provider ?? providerNames.find(candidate => process.env[providers[candidate].env]);
   if (!name) throw new Error('set ANTHROPIC_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY for the api runner');
   if (!Object.hasOwn(providers, name)) throw new Error(`unknown provider: ${name}`);
 
@@ -102,7 +123,7 @@ async function runApi(prompt, model, provider) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...headers },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(defaultTimeout),
+      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
     });
   } catch (error) {
     throw new Error(`${name} API: ${error.message}`, { cause: error });
@@ -113,23 +134,25 @@ async function runApi(prompt, model, provider) {
   }
   const result = await response.json();
   if (config.refused?.(result)) throw new Error(`${name} API: the model refused to complete the audit`);
-  const truncated = config.truncated(result);
-  if (truncated !== null) throw new Error(`${name} API: incomplete response (${truncated})`);
+  const incomplete = config.incompleteReason(result);
+  if (incomplete !== null) throw new Error(`${name} API: incomplete response (${incomplete})`);
   const output = config.output(result)?.join('');
   if (!output?.trim()) throw new Error(`${name} API: response contained no audit text`);
   return output;
 }
 
-export async function runAudit({ data, prompt, runner, model, provider }) {
+/** prompt を runner（claude / codex / api）に渡し、監査結果の文字列を返す。 */
+export async function runAudit({ prompt, runner, model, provider }) {
   switch (runner) {
-    case 'json': return JSON.stringify(data);
-    case 'prompt': return prompt;
     case 'claude': {
+      // 組み込みツールと MCP サーバーを使わせず、許可を求めず（許可のないツールは拒否）、セッションを保存しない。
       const args = ['-p', '--no-session-persistence', '--permission-mode', 'dontAsk', '--tools', '', '--strict-mcp-config'];
       if (model) args.push('--model', model);
       return runCommand('claude', args, prompt);
     }
     case 'codex': {
+      // 読み取り専用のサンドボックスで、セッションを保存せずに実行する。--skip-git-repo-check は、作業ディレクトリが
+      // git リポジトリでなくても実行する指定。最後の - はプロンプトを標準入力から読む指定。
       const args = ['exec', '--sandbox', 'read-only', '--ephemeral', '--skip-git-repo-check'];
       if (model) args.push('-m', model);
       return runCommand('codex', [...args, '-'], prompt);

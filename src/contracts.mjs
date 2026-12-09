@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { parseHunks } from './git.mjs';
+import { parseHunks } from './hunks.mjs';
 
 const entities = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
 

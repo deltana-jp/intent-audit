@@ -3,8 +3,10 @@ import { basename, relative, resolve, sep } from 'node:path';
 import { diffGradle, diffManifest, diffPackageManifest, diffStringResources, diffWorkflow } from './contracts.mjs';
 import {
   blameFileTopCommits, blameRange, commitBody, diffFile, diffNameStatus, diffNumstat,
-  isAncestor, issueOrPullRequest, logCommits, parseHunks, repositoryRoot, resolveRange, showFile,
+  isAncestor, logCommits, repositoryRoot, resolveRange, showFile,
 } from './git.mjs';
+import { issueOrPullRequest } from './github.mjs';
+import { parseHunks } from './hunks.mjs';
 
 const kinds = ['manifest', 'gradle', 'strings', 'package_manifest', 'workflow', 'main_code', 'test_code', 'docs', 'other'];
 const contractKeys = {
