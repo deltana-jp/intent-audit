@@ -281,6 +281,49 @@ test('CLI times out both runners and cleans temporary directories even when the 
   }
 });
 
+test('CLI checks timeout settings before auditing and only when they are used', t => {
+  const repo = setup(t);
+  const env = { ...process.env, INTENT_AUDIT_TIMEOUT_MS: '', INTENT_AUDIT_GH_TIMEOUT_MS: '' };
+  // 空は未設定と同じく既定値を使う。差分が空なので、LLM も gh も呼ばれない。
+  for (const args of [['--runner', 'claude'], ['--runner', 'json', '--resolve-issues']]) {
+    const result = run(['HEAD..HEAD', ...args], { cwd: repo, env });
+    assert.equal(result.status, 0, result.stderr);
+  }
+  for (const value of ['0', '1.5', 'abc', '2147483648']) {
+    for (const [name, args] of [
+      ['INTENT_AUDIT_TIMEOUT_MS', ['--runner', 'claude']],
+      ['INTENT_AUDIT_TIMEOUT_MS', ['--runner', 'codex']],
+      ['INTENT_AUDIT_TIMEOUT_MS', ['--runner', 'api']],
+      ['INTENT_AUDIT_GH_TIMEOUT_MS', ['--runner', 'json', '--gh-pr', '42']],
+      ['INTENT_AUDIT_GH_TIMEOUT_MS', ['--runner', 'json', '--resolve-issues']],
+    ]) {
+      // リポジトリがなくても、git や gh を呼ぶ前に設定の誤りを報告する。
+      const result = run([...args, '--repo', '/no-such-repo'], { env: { ...env, [name]: value } });
+      assert.equal(result.status, 1);
+      assert.equal(result.stdout, '');
+      assert.equal(result.stderr, `intent-audit: ${name} must be an integer from 1 to 2147483647\n`);
+    }
+    // 使わない設定は確かめない。
+    const unused = run(['HEAD..HEAD', '--runner', 'json'], {
+      cwd: repo, env: { ...env, INTENT_AUDIT_TIMEOUT_MS: value, INTENT_AUDIT_GH_TIMEOUT_MS: value },
+    });
+    assert.equal(unused.status, 0, unused.stderr);
+  }
+  // api ランナーは、Node.js の fetch が待てる 300 秒までしか延ばせない。
+  for (const [runner, value] of [['api', '300000'], ['claude', '300001']]) {
+    const result = run(['HEAD..HEAD', '--runner', runner], {
+      cwd: repo, env: { ...env, INTENT_AUDIT_TIMEOUT_MS: value },
+    });
+    assert.equal(result.status, 0, result.stderr);
+  }
+  const tooLong = run(['--runner', 'api', '--repo', '/no-such-repo'], {
+    env: { ...env, INTENT_AUDIT_TIMEOUT_MS: '300001' },
+  });
+  assert.equal(tooLong.status, 1);
+  assert.equal(tooLong.stdout, '');
+  assert.equal(tooLong.stderr, 'intent-audit: INTENT_AUDIT_TIMEOUT_MS must be at most 300000 for --runner api\n');
+});
+
 test('CLI sends API requests with the selected provider and detects API keys', t => {
   const repo = setup(t);
   const preload = join(repo, 'fetch-stub.mjs');
@@ -290,6 +333,17 @@ test('CLI sends API requests with the selected provider and detects API keys', t
       const { headers } = options;
       const body = JSON.parse(options.body);
       assert.equal(options.method, 'POST');
+      if (process.env.AUDIT_TEST_API_HANG) {
+        // 本物の通信と同じく、打ち切られるまでプロセスを終わらせない。
+        const keepAlive = setInterval(() => {}, 1000);
+        const aborted = new Promise((resolve, reject) => options.signal.addEventListener('abort', () => {
+          clearInterval(keepAlive);
+          reject(options.signal.reason);
+        }));
+        if (process.env.AUDIT_TEST_API_HANG === 'request') return aborted;
+        const stream = new ReadableStream({ start: controller => aborted.catch(error => controller.error(error)) });
+        return new Response(stream, { status: process.env.AUDIT_TEST_API_HANG === 'error-body' ? 429 : 200 });
+      }
       if (process.env.AUDIT_TEST_HTTP_ERROR) return new Response('rate\\nlimit ' + 'x'.repeat(500) + ' secret-tail', { status: 429 });
       const truncated = process.env.AUDIT_TEST_TRUNCATED;
       if (url === 'https://api.anthropic.com/v1/messages') {
@@ -354,6 +408,20 @@ test('CLI sends API requests with the selected provider and detects API keys', t
   }, ['--import', preload]);
   assert.equal(rejected.status, 1);
   assert.equal(rejected.stderr, `intent-audit: openai API: HTTP 429: rate limit ${'x'.repeat(389)}\n`);
+  // INTENT_AUDIT_TIMEOUT_MS は、応答の本文を読み終えるまでの待ち時間になる。
+  for (const [hang, message] of [
+    ['request', 'timed out after 300 ms'],
+    ['body', 'timed out after 300 ms'],
+    ['error-body', 'timed out after 300 ms (HTTP 429)'],
+  ]) {
+    const timedOut = run(['--runner', 'api'], {
+      cwd: repo, timeout: 5000,
+      env: { ...env, ANTHROPIC_API_KEY: 'anthropic-test', AUDIT_TEST_API_HANG: hang, INTENT_AUDIT_TIMEOUT_MS: '300' },
+    }, ['--import', preload]);
+    assert.equal(timedOut.status, 1);
+    assert.equal(timedOut.stdout, '');
+    assert.equal(timedOut.stderr, `intent-audit: anthropic API: ${message}\n`);
+  }
 });
 
 test('package version is 0.2.0', () => {

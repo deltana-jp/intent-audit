@@ -96,8 +96,9 @@ export function collectOriginalCommitDetails(data) {
 /**
  * original_commit_details が参照する GitHub の Issue/PR（"#123" か "GH-123"）を、出てきた順に5件まで gh で引き、
  * data.resolved_issues に入れる。引けなかったものは blind_spots.issue_lookup_failures に記録する。
+ * ghTimeout は gh の待ち時間（ミリ秒、省略時は既定値）。
  */
-export function resolveOriginalIssues(data) {
+export function resolveOriginalIssues(data, ghTimeout) {
   const numbers = new Set();
   for (const { issue_refs: refs = [] } of Object.values(data.original_commit_details)) {
     for (const ref of refs) {
@@ -110,7 +111,7 @@ export function resolveOriginalIssues(data) {
   data.resolved_issues = [];
   for (const number of [...numbers].slice(0, MAX_RESOLVED_ISSUES)) {
     try {
-      const { kind, title, state, body, url } = issueOrPullRequest(data.repo, number);
+      const { kind, title, state, body, url } = issueOrPullRequest(data.repo, number, ghTimeout);
       const bodyExcerpt = excerpt(body ?? '', ISSUE_BODY_CHARS);
       data.resolved_issues.push({ number, kind, title, state, body_excerpt: bodyExcerpt, url });
     } catch (error) {

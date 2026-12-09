@@ -15,10 +15,12 @@ const LARGE_DIFF_LINES = 1000;
 /**
  * repo の range（"<base>..<head>" か "<base>...<head>"）を監査する JSON を作る。
  * rulesFile がなければ、比較元のルールのファイルを読む。resolveIssues なら、original_commits が参照する
- * Issue/PR を gh で引く。JSON が maxJsonBytes を超えたら、意図を読む手がかりとして価値の低いものから削る。
+ * Issue/PR を gh で引く（ghTimeout は gh の待ち時間のミリ秒で、省略時は既定値）。JSON が maxJsonBytes を
+ * 超えたら、意図を読む手がかりとして価値の低いものから削る。
  */
 export function extractAuditData({
   repo, range, claim, prTitle, prBody, rulesFile, maxJsonBytes = DEFAULT_MAX_JSON_BYTES, resolveIssues = false,
+  ghTimeout,
 }) {
   if (!Number.isSafeInteger(maxJsonBytes) || maxJsonBytes < 1) {
     throw new Error('maxJsonBytes must be a positive integer');
@@ -63,7 +65,7 @@ export function extractAuditData({
   blind.large_diff = files.length >= LARGE_DIFF_FILES
     || summary.total_added_lines + summary.total_removed_lines >= LARGE_DIFF_LINES;
   data.original_commit_details = collectOriginalCommitDetails(data);
-  if (resolveIssues) resolveOriginalIssues(data);
+  if (resolveIssues) resolveOriginalIssues(data, ghTimeout);
   fitToBudget(data, maxJsonBytes);
   return data;
 }

@@ -6,7 +6,7 @@ import { extractAuditData } from '../src/extract.mjs';
 import { repositoryRoot } from '../src/git.mjs';
 import { pullRequest } from '../src/github.mjs';
 import { buildPrompt } from '../src/prompt.mjs';
-import { llmRunners, providerNames, runAudit } from '../src/runners.mjs';
+import { llmRunners, MAX_API_TIMEOUT_MS, providerNames, runAudit } from '../src/runners.mjs';
 
 const help = `Usage: intent-audit [range] [options]
 
@@ -32,6 +32,8 @@ const DEFAULT_RANGE = 'HEAD~1..HEAD';
 const outputRunners = ['json', 'prompt'];
 // 決定論メモに並べる切り詰めファイルの数
 const LISTED_TRUNCATED_FILES = 5;
+// 待ち時間の環境変数に指定できる最大値（Node.js のタイマーが扱える上限）
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 function assertPositiveInteger(value, flag) {
   if (value !== undefined && (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < 1)) {
@@ -39,7 +41,24 @@ function assertPositiveInteger(value, flag) {
   }
 }
 
-/** 引数を読んで検証する。--help があれば、parseArgs による構文の検査だけで返す。 */
+/**
+ * 環境変数 name の待ち時間（ミリ秒）。未設定か空なら undefined を返し、呼び出し先の既定値を使わせる
+ * （GitHub Actions では、未設定の変数を渡すと空になる）。1〜MAX_TIMEOUT_MS の整数でなければエラーにする。
+ */
+function timeoutSetting(name) {
+  const value = process.env[name];
+  if (value === undefined || value === '') return undefined;
+  const timeout = Number(value);
+  if (!Number.isInteger(timeout) || timeout < 1 || timeout > MAX_TIMEOUT_MS) {
+    throw new Error(`${name} must be an integer from 1 to ${MAX_TIMEOUT_MS}`);
+  }
+  return timeout;
+}
+
+/**
+ * 引数を読んで検証する。--help があれば、parseArgs による構文の検査だけで返す。
+ * 待ち時間の環境変数も、使うものだけをここで読む（監査を始めてから設定の誤りに気づくことがないように）。
+ */
 function parseOptions() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
@@ -67,7 +86,13 @@ function parseOptions() {
   }
   assertPositiveInteger(values['max-json-bytes'], '--max-json-bytes');
   assertPositiveInteger(values['gh-pr'], '--gh-pr');
-  return { ...values, range: positionals[0] };
+  const runnerTimeout = llmRunners.includes(values.runner) ? timeoutSetting('INTENT_AUDIT_TIMEOUT_MS') : undefined;
+  if (values.runner === 'api' && runnerTimeout > MAX_API_TIMEOUT_MS) {
+    throw new Error(`INTENT_AUDIT_TIMEOUT_MS must be at most ${MAX_API_TIMEOUT_MS} for --runner api`);
+  }
+  const usesGh = values['gh-pr'] !== undefined || values['resolve-issues'];
+  const ghTimeout = usesGh ? timeoutSetting('INTENT_AUDIT_GH_TIMEOUT_MS') : undefined;
+  return { ...values, range: positionals[0], runnerTimeout, ghTimeout };
 }
 
 /**
@@ -78,7 +103,7 @@ function auditTarget(values) {
   const prNumber = values['gh-pr'];
   // --gh-pr のときは、gh をリポジトリのルートで実行する。
   const repo = prNumber === undefined ? values.repo : repositoryRoot(values.repo);
-  const pr = prNumber === undefined ? undefined : pullRequest(repo, Number(prNumber));
+  const pr = prNumber === undefined ? undefined : pullRequest(repo, Number(prNumber), values.ghTimeout);
   const range = values.range ?? (pr ? pr.range : DEFAULT_RANGE);
   if (range === undefined) throw new Error(`gh pr view ${prNumber}: missing or invalid base/head commit IDs`);
   const budget = values['max-json-bytes'];
@@ -91,15 +116,16 @@ function auditTarget(values) {
     rulesFile: values.rules,
     maxJsonBytes: budget === undefined ? undefined : Number(budget),
     resolveIssues: values['resolve-issues'],
+    ghTimeout: values.ghTimeout,
   };
 }
 
 /** --runner に応じた出力を作る。差分が空なら LLM を呼ばない。 */
-async function renderResult(data, { runner, model, provider }) {
+async function renderResult(data, { runner, model, provider, runnerTimeout }) {
   if (runner === 'json') return JSON.stringify(data);
   if (runner === 'prompt') return buildPrompt(data);
   if (data.blind_spots.empty_diff) return emptyDiffResult(data);
-  const result = await runAudit({ prompt: buildPrompt(data), runner, model, provider });
+  const result = await runAudit({ prompt: buildPrompt(data), runner, model, provider, timeout: runnerTimeout });
   return appendAuditNotes(result, data);
 }
 

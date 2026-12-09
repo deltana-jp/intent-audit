@@ -123,6 +123,13 @@ ANTHROPIC_API_KEY=... intent-audit --repo /path/to/repo main...HEAD --runner api
 | `--max-json-bytes <n>` | 決定論 JSON の切り詰め目標バイト数（省略が多い場合に拡大。必須情報だけで超える場合は `budget_exceeded` を記録） |
 | `--out <file>` | 結果をファイルへ書き出し |
 
+待ち時間の上限は環境変数で変えられます（ミリ秒。1〜2147483647 の整数。未設定か空なら既定値）。
+
+| 環境変数 | 内容 |
+| :--- | :--- |
+| `INTENT_AUDIT_TIMEOUT_MS` | LLM の応答（`claude` / `codex` / `api`。既定: 180000。`api` は 300000 まで） |
+| `INTENT_AUDIT_GH_TIMEOUT_MS` | `gh` の呼び出し1回（既定: 10000） |
+
 ## プロジェクト固有ルールの置き方（任意）
 
 対象リポジトリのルートに `.intent-audit.md` を置いておくと、監査の判断基準として自動参照されます。PR 内での改ざんを防ぐため比較元コミットから読み込み、差分内で `.intent-audit.md` / `AGENTS.md` / `CLAUDE.md` が変更された場合は決定論メモで警告します。
