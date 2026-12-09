@@ -504,9 +504,6 @@ test('--resolve-issues prefers code references, deduplicates numbers and continu
   assert.match(prompt.stdout, /resolved_issues は元コミットが参照していた過去の Issue\/PR の背景として参照/);
 
   const expected = structuredClone(data);
-  delete expected.other_files[0].hunks;
-  expected.blind_spots.truncated_files = ['README.md'];
-  expected.blind_spots.large_diff = true;
   const assertAtExpectedSize = () => {
     const budget = String(Buffer.byteLength(JSON.stringify(expected)));
     const clipped = run([...args, '--resolve-issues', '--max-json-bytes', budget], options);

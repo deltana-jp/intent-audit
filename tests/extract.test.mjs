@@ -591,10 +591,11 @@ test('keeps up to ten claimed bodies and extracts references from full original 
 });
 
 test('budget trims evidence in audit priority order and keeps rule hunks last', t => {
-  const { repo, write, commit } = setup(t);
+  const { repo, git, write, commit } = setup(t);
+  const stableTestLines = Array.from({ length: 12 }, (_, index) => `const stable${index} = "${'s'.repeat(60)}";`).join('\n');
   write('app.js', 'const previous = true;\n');
   write('AGENTS.md', 'Retain existing behavior\n');
-  write('tests/modified.js', 'assert.ok(previous());\n');
+  write('tests/modified.js', `${stableTestLines}\nassert.ok(previous());\n`);
   write('tests/append.js', 'assert.ok(existing());\n');
   const lines = [];
   for (let index = 0; index < 4; index++) {
@@ -605,13 +606,14 @@ test('budget trims evidence in audit priority order and keeps rule hunks last', 
     commit(`Add functions ${index}`, 'Rationale '.repeat(24));
   }
   rmSync(join(repo, 'removed.js'));
+  git('mv', 'tests/modified.js', 'tests/renamed-modified.js');
   write('app.js', `const current = "${'a'.repeat(5000)}";\n`);
   write('added.js', 'const added = true;\n');
   write('AGENTS.md', `Document behavior changes ${'x'.repeat(6000)}\n`);
   write('z.md', 'x'.repeat(620) + '\n');
   write('tests/new.js', 'x'.repeat(320) + '\n');
   write('tests/append.js', `assert.ok(existing());\n// ${'x'.repeat(220)}\n`);
-  write('tests/modified.js', `assert.ok(current()); // ${'x'.repeat(900)}\n`);
+  write('tests/renamed-modified.js', `${stableTestLines}\nassert.ok(current()); // ${'x'.repeat(300)}\n`);
   commit('Change behavior');
   const args = { repo, range: 'HEAD~1..HEAD' };
   const full = extractAuditData(args);
@@ -636,10 +638,10 @@ test('budget trims evidence in audit priority order and keeps rule hunks last', 
   expected.blind_spots.truncated_files = ['added.js'];
   expected.blind_spots.large_diff = true;
   assert.deepEqual(extractAtExpectedSize(), expected);
-  trimExcerpt('z.md');
   for (const entry of Object.values(expected.original_commit_details)) delete entry.body;
   assert.deepEqual(extractAtExpectedSize(), expected);
-  for (const path of ['tests/new.js', 'tests/append.js', 'tests/modified.js']) trimExcerpt(path);
+  trimExcerpt('z.md');
+  for (const path of ['tests/new.js', 'tests/append.js', 'tests/renamed-modified.js']) trimExcerpt(path);
 
   deleted.hunks[0].removed = deleted.hunks[0].removed.slice(0, 2);
   expected.blind_spots.truncated_files.push('removed.js');

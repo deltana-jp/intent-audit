@@ -267,7 +267,6 @@ function fitToBudget(data, maxBytes) {
   const ruleFiles = new Set(blind.modified_rule_files);
   const isRuleFile = file => ruleFiles.has(file.path) || (file.old_path !== undefined && ruleFiles.has(file.old_path));
   trimHunks(data.code_changes, true, change => change.status === 'A');
-  trimHunks(data.other_files, false, file => !isRuleFile(file));
 
   const bodies = [
     ...Object.values(data.original_commit_details).map(entry => ({ entry, key: 'body' })),
@@ -281,9 +280,11 @@ function fitToBudget(data, maxBytes) {
     bytes -= size;
   }
 
+  trimHunks(data.other_files, false, file => !isRuleFile(file));
   const modifiedTests = new Set(data.test_changes.tests_deleted_or_modified);
-  trimHunks(data.test_changes.diff_excerpts, false, file => !modifiedTests.has(file.path));
-  trimHunks(data.test_changes.diff_excerpts, false, file => modifiedTests.has(file.path));
+  const isModifiedTest = file => modifiedTests.has(file.old_path ?? file.path);
+  trimHunks(data.test_changes.diff_excerpts, false, file => !isModifiedTest(file));
+  trimHunks(data.test_changes.diff_excerpts, false, isModifiedTest);
   trimHunks(data.code_changes, false, change => change.deleted_file);
   if (bytes > maxBytes) {
     const deleted = data.code_changes.filter(change => change.deleted_file);
