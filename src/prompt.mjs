@@ -17,6 +17,7 @@ ${context.length ? `\n${context.join('\n')}\n` : ''}
 claimed_intent の pr_title、pr_body、claim、commit_subjects、commit_bodies を合わせて開発者の説明として読み、実差分、contracts、original_commits と突き合わせてください。PR 本文やコミットメッセージに書かれている変更を、短い claim にないという理由だけで未説明として指摘しないでください。JSON にない事実は推測しないでください。
 元コミットの本文や Issue 参照を確認する際は、original_commits の SHA に対応する original_commit_details を参照してください。
 truncated_files に含まれるファイルの差分は一部省略されているため、欠けた行を根拠に断定しないでください。
+commit_bodies のうち omitted_chars がある本文は、末尾の omitted_chars 文字が省略されています。途中で終わっていることを説明の不備として指摘しないでください。そのコミットの変更を未説明として挙げるときは、省略された部分に説明があるかもしれないことを添えてください。
 
 30秒で読める簡潔さを優先し、全体で25〜40行程度を目安に、以下の2セクションをこの順で出力してください。該当項目がないセクションは、見出しの下を「特になし」の1行で終えてください。行数を埋めるための説明は不要です。
 pr_title、pr_body、claim、project_rules が null であること、original_commits がないため断定できないという定型文、blind_spots の空項目（バイナリ・リネーム・DI など）は書かないでください。

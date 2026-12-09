@@ -9,7 +9,6 @@ import { issueOrPullRequest } from './github.mjs';
 // 文字数の上限はコードポイント単位
 const MAX_RULES_CHARS = 4000;
 const MAX_COMMIT_BODIES = 10;
-const COMMIT_BODY_CHARS = 400;
 const ORIGINAL_COMMIT_BODY_CHARS = 240;
 const MAX_RESOLVED_ISSUES = 5;
 const ISSUE_BODY_CHARS = 400;
@@ -27,13 +26,15 @@ function excerpt(text, limit) {
   return Array.from(text).slice(0, limit).join('');
 }
 
-/** PR とコミットが述べる意図（claimed_intent）。本文のあるコミットは先頭10件まで、本文は400文字まで載せる。 */
+/**
+ * PR とコミットが述べる意図（claimed_intent）。本文のあるコミットは先頭10件まで載せる。
+ * 本文は全文を載せ、JSON が予算に収まらないときだけ、予算処理（budget.mjs）が縮める。
+ */
 export function claimedIntent({ prTitle, prBody, claim, commits }) {
   return {
     pr_title: prTitle ?? null, pr_body: prBody ?? null, claim: claim ?? null,
     commit_subjects: commits.map(({ summary }) => summary),
-    commit_bodies: commits.filter(({ body }) => body).slice(0, MAX_COMMIT_BODIES)
-      .map(commit => ({ ...commit, body: excerpt(commit.body, COMMIT_BODY_CHARS) })),
+    commit_bodies: commits.filter(({ body }) => body).slice(0, MAX_COMMIT_BODIES),
   };
 }
 

@@ -150,6 +150,11 @@ function appendAuditNotes(result, data) {
       + `（先頭${LISTED_TRUNCATED_FILES}件までを表示）。${paths}。`
       + '詳細を含めるには --max-json-bytes を増やしてください。');
   }
+  const shortenedBodies = data.claimed_intent.commit_bodies.filter(commit => commit.omitted_chars).length;
+  if (shortenedBodies) {
+    notes.push(`- 後半を省略したコミット本文は ${shortenedBodies} 件です。`
+      + '全文を含めるには --max-json-bytes を増やしてください。');
+  }
   if (budget_exceeded) {
     notes.push('- 切り詰め後も JSON が上限を超えています。必要に応じて --max-json-bytes を増やしてください。');
   }

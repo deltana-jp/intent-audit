@@ -1,7 +1,10 @@
-// 監査 JSON を --max-json-bytes 以内に収める。意図を読む手がかりとして価値の低いものから順に、
-// 差分の行（hunks）・コミットと Issue の本文・削除ファイルの付帯情報を削る。
+// 監査 JSON を --max-json-bytes 以内に収める。意図を読む手がかりとして価値の低いものから削る。まず生成物の
+// 差分の行（hunks）、次に開発者のコミット本文の後半、そのあとほかの差分の行・元コミットと Issue の本文・
+// 削除ファイルの付帯情報を、fitToBudget の番号の順に削る。
 import { isGenerated } from './classify.mjs';
 
+// 予算に収まらないときに、開発者のコミット本文（claimed_intent.commit_bodies）を縮める長さ（コードポイント単位）
+const CLAIMED_BODY_CHARS = 400;
 // 削除ファイルの original_commits を減らすときに残す件数
 const KEPT_DELETED_FILE_COMMITS = 2;
 // 移設先の判定。前後の空白を除いて8文字以上の行だけを比べる。削除・変更された行と一致する追加行（重複を除く）が
@@ -12,8 +15,9 @@ const MOVED_LINES_MIN = 3;
 const MOVED_LINES_ENOUGH = 20;
 
 /**
- * data が maxBytes を超えていたら、次の順に削って収める（その場で書き換える）。削ったファイルは
- * blind_spots.truncated_files に載せ、large_diff を立てる。それでも収まらなければ budget_exceeded を立てる。
+ * data が maxBytes を超えていたら、次の順に削って収める（その場で書き換える）。縮めたコミット本文には、
+ * 省いた文字数を omitted_chars として添える。削ったファイルは blind_spots.truncated_files に載せ、
+ * large_diff を立てる。それでも収まらなければ budget_exceeded を立てる。
  */
 export function fitToBudget(data, maxBytes) {
   const budget = new Budget(data, maxBytes);
@@ -35,28 +39,30 @@ export function fitToBudget(data, maxBytes) {
   budget.trimHunks(code, change => generated(change) && change.deleted_file);
   budget.trimHunks(others, file => generated(file) && !isRule(file));
   budget.trimHunks(tests, generated);
-  // 2. 新規ファイル（移設先を除く）
+  // 2. 開発者のコミット本文（大きいものから、先頭 CLAIMED_BODY_CHARS 文字に縮める）
+  budget.shortenBodies(data.claimed_intent.commit_bodies, CLAIMED_BODY_CHARS);
+  // 3. 新規ファイル（移設先を除く）
   budget.trimHunks(code, isPureNew, keepEmpty);
   budget.trimHunks(others, file => isPureNew(file) && !isRule(file));
-  // 3. 文書・その他のファイル（既存のもの、次に移設先）
+  // 4. 文書・その他のファイル（既存のもの、次に移設先）
   budget.trimHunks(others, file => file.status !== 'A' && !isRule(file));
   budget.trimHunks(others, file => moveDestinations.has(file.path) && !isRule(file));
-  // 4. コミットと Issue の本文
+  // 5. 元コミットと Issue の本文
   budget.dropFields([
     ...Object.values(data.original_commit_details).map(entry => ({ entry, key: 'body' })),
     ...(data.resolved_issues ?? []).map(entry => ({ entry, key: 'body_excerpt' })),
   ]);
-  // 5. テスト（tests_deleted_or_modified にないもの、次にあるもの）
+  // 6. テスト（tests_deleted_or_modified にないもの、次にあるもの）
   budget.trimHunks(tests, file => !isModifiedTest(file));
   budget.trimHunks(tests, isModifiedTest);
-  // 6. 削除されたコード（本文、次に removed_symbols、最後に original_commits を2件に）
+  // 7. 削除されたコード（本文、次に removed_symbols、最後に original_commits を2件に）
   budget.trimHunks(code, change => change.deleted_file);
   const deletedCode = code.filter(change => change.deleted_file);
   budget.trimLists(deletedCode, 'removed_symbols', 0);
   budget.trimLists(deletedCode, 'original_commits', KEPT_DELETED_FILE_COMMITS);
-  // 7. 削除されていないコード（移設先の新規ファイルを含む）
+  // 8. 削除されていないコード（移設先の新規ファイルを含む）
   budget.trimHunks(code, change => !change.deleted_file, keepEmpty);
-  // 8. ルールのファイル
+  // 9. ルールのファイル
   budget.trimHunks(others, isRule);
 
   // 削る前から truncated_files に同じパスが重複していれば（UTF-8 として不正なバイトを含む別々のパスが、
@@ -86,6 +92,30 @@ class Budget {
 
   fits() {
     return this.#bytes <= this.#maxBytes;
+  }
+
+  /**
+   * commits の各要素を、body の大きい順に収まるまで、body を先頭 limit 文字（コードポイント単位）に縮めて
+   * 省いた文字数を omitted_chars として添えた新しい要素に置き換える。limit 文字以下の本文と、縮めても
+   * JSON が小さくならない本文は、そのまま残す。
+   */
+  shortenBodies(commits, limit) {
+    if (this.fits()) return;
+    const entries = commits.map((commit, index) => ({ commit, index }))
+      .filter(({ commit }) => commit.body.length > limit)
+      .map(entry => ({ ...entry, size: jsonBytes(entry.commit.body) }))
+      .sort((left, right) => right.size - left.size);
+    for (const { commit, index } of entries) {
+      if (this.fits()) break;
+      const { head, rest } = headAndRest(commit.body, limit);
+      if (!rest) continue;
+      const shortened = { ...commit, body: head, omitted_chars: rest };
+      const saved = jsonBytes(commit) - jsonBytes(shortened);
+      // 本文が limit をわずかに超えるだけなら、omitted_chars を足すぶんかえって大きくなる。そのときは縮めない。
+      if (saved <= 0) continue;
+      commits[index] = shortened;
+      this.#bytes -= saved;
+    }
   }
 
   /**
@@ -158,6 +188,23 @@ class Budget {
       this.#bytes -= 1;
     }
   }
+}
+
+/**
+ * text の先頭 limit 文字（コードポイント単位）と、それより後ろの文字数。大きな本文を文字の配列にすると
+ * メモリが足りなくなるので、配列は作らない。
+ */
+function headAndRest(text, limit) {
+  let end = 0;
+  let count = 0;
+  for (const char of text) {
+    if (count === limit) break;
+    end += char.length;
+    count += 1;
+  }
+  let rest = 0;
+  for (const _ of text.slice(end)) rest += 1;
+  return { head: text.slice(0, end), rest };
 }
 
 /**

@@ -111,6 +111,9 @@ test('CLI reads claims and rules, writes JSON, and produces the fixed Japanese p
   const [instructions, json] = prompt.stdout.split('監査 JSON\n');
   assert.match(instructions, /30秒.*25〜40行.*2セクション/);
   assert.match(instructions, /pr_title、pr_body、claim、commit_subjects、commit_bodies を合わせて開発者の説明として読み/);
+  assert.match(instructions, /omitted_chars がある本文は、末尾の omitted_chars 文字が省略されています。/);
+  assert.match(instructions, /文字が省略されています。途中で終わっていることを説明の不備として指摘しないでください。/);
+  assert.match(instructions, /未説明として挙げるときは、省略された部分に説明があるかもしれないことを添えて/);
   assert.match(instructions, /PR 本文やコミットメッセージに書かれている変更を、短い claim にないという理由だけで未説明として指摘しない/);
   assert.match(instructions, /truncated_files に含まれるファイルの差分は一部省略されているため、欠けた行を根拠に断定しない/);
   const judgments = instructions.split('### 判断が必要な点\n')[1].split('### 確認できていない点')[0];
@@ -545,6 +548,32 @@ test('CLI appends deterministic notes after the LLM output for all flagged condi
   assert.match(output, /切り詰め後も JSON が上限を超えています/);
   assert.match(output, /比較範囲が逆向き/);
   assert.match(output, /ルールが変更されたファイルは "AGENTS\.md"/);
+});
+
+test('CLI notes commit bodies shortened to fit the JSON budget', t => {
+  const repo = setup(t);
+  const git = (...args) => gitAt(repo, ...args);
+  writeFileSync(join(repo, 'app.js'), 'const explained = false;\n');
+  git('add', '-A');
+  git('commit', '-m', 'Explain briefly', '-m', 'Short reason');
+  writeFileSync(join(repo, 'app.js'), 'const explained = true;\n');
+  git('commit', '-a', '-m', 'Explain at length', '-m', 'r'.repeat(1000));
+  const dir = join(repo, 'stubs');
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'claude'), `#!${process.execPath}
+    const { readFileSync, writeSync } = require('node:fs');
+    readFileSync(0, 'utf8');
+    writeSync(1, 'Fixture audit\\n');
+  `, { mode: 0o755 });
+  const options = { cwd: repo, env: { ...process.env, PATH: dir + delimiter + process.env.PATH } };
+  const json = run(['HEAD~2..HEAD', '--runner', 'json'], options);
+  assert.equal(json.status, 0, json.stderr);
+  // 長い本文を縮めれば収まり、差分の行は削らずに済む大きさにする。短い本文は縮めないので、件数に入らない。
+  const budget = String(Buffer.byteLength(JSON.stringify(JSON.parse(json.stdout))) - 100);
+  const audit = run(['HEAD~2..HEAD', '--runner', 'claude', '--max-json-bytes', budget], options);
+  assert.equal(audit.status, 0, audit.stderr);
+  assert.equal(audit.stdout, 'Fixture audit\n\n---\n[intent-audit 決定論メモ]\n'
+    + '- 後半を省略したコミット本文は 1 件です。全文を含めるには --max-json-bytes を増やしてください。\n');
 });
 
 test('--resolve-issues prefers code references, deduplicates numbers and continues after lookup failures', t => {

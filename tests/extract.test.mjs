@@ -559,7 +559,7 @@ test('detects reversed and empty ranges independently', t => {
   }
 });
 
-test('keeps up to ten claimed bodies and extracts references from full original messages', t => {
+test('keeps up to ten claimed bodies in full and extracts references from full original messages', t => {
   const { repo, write, commit } = setup(t);
   for (const path of ['app.js', 'removed.js', 'README.md']) write(path, 'function old() {}\n');
   const summary = 'Support #123 and GH-234 with ABC9-345, skip x#456 and #1a2b3c';
@@ -571,7 +571,7 @@ test('keeps up to ten claimed bodies and extracts references from full original 
     const summary = `Update ${index}`;
     const body = `Details ${index}\n${'𠮷'.repeat(400)}`;
     write('app.js', `function changed${index}() {}\n`);
-    bodies.unshift({ sha: commit(summary, body), summary, body: Array.from(body).slice(0, 400).join('') });
+    bodies.unshift({ sha: commit(summary, body), summary, body });
   }
   rmSync(join(repo, 'removed.js'));
   write('README.md', 'New promise\n');
@@ -588,6 +588,65 @@ test('keeps up to ten claimed bodies and extracts references from full original 
       issue_refs: ['#123', 'GH-234', 'ABC9-345', 'AB-678', '#789', '#890'],
     },
   });
+});
+
+test('budget shortens long claimed commit bodies, largest first, before trimming code hunks', t => {
+  const { repo, write, commit } = setup(t);
+  write('app.js', 'const value = 0;\n');
+  const base = commit('Add value');
+  for (const [index, length] of [600, 1000, 800].entries()) {
+    write('app.js', `const value = ${index + 1};\n`);
+    commit(`Change value ${index}`, `Reason ${index}\n${'𠮷'.repeat(length)}`);
+  }
+  write('app.js', 'const value = 4;\n');
+  commit('Tweak value', 'b'.repeat(401));
+  write('app.js', 'const value = 5;\n');
+  commit('Finish value', 'Short reason');
+  const args = { repo, range: `${base}..HEAD` };
+  const expected = extractAuditData(args);
+  const bodies = expected.claimed_intent.commit_bodies;
+  assert.deepEqual(bodies.map(({ body }) => Array.from(body).length), [12, 401, 809, 1009, 609]);
+  const extractAtExpectedSize = () =>
+    extractAuditData({ ...args, maxJsonBytes: Buffer.byteLength(JSON.stringify(expected)) });
+  // 予算に収まるまで、大きい本文から先頭400文字に縮め、省いた文字数を添える。差分の行は削らない。
+  for (const index of [3, 2, 4]) {
+    const chars = Array.from(bodies[index].body);
+    bodies[index] = { ...bodies[index], body: chars.slice(0, 400).join(''), omitted_chars: chars.length - 400 };
+    assert.deepEqual(extractAtExpectedSize(), expected);
+  }
+  // 縮めても小さくならない本文（401文字）はそのまま残し、収まらなければ、これまでどおり差分の行を削る。
+  const clipped = extractAuditData({ ...args, maxJsonBytes: Buffer.byteLength(JSON.stringify(expected)) - 1 });
+  assert.deepEqual(clipped.claimed_intent, expected.claimed_intent);
+  assert.deepEqual(clipped.blind_spots.truncated_files, ['app.js']);
+});
+
+test('budget trims generated files before shortening claimed commit bodies', t => {
+  const { repo, write, commit } = setup(t);
+  const lockLines = version => Array.from({ length: 40 }, (_, index) => `"dependency-${index}": "${version}.0.0",`);
+  write('app.js', 'const value = 0;\n');
+  write('package-lock.json', `${lockLines(1).join('\n')}\n`);
+  const base = commit('Add value');
+  write('app.js', 'const value = 1;\n');
+  write('package-lock.json', `${lockLines(2).join('\n')}\n`);
+  commit('Change value', `Reason\n${'𠮷'.repeat(600)}`);
+  const args = { repo, range: `${base}..HEAD` };
+  const expected = extractAuditData(args);
+  const lock = expected.other_files.find(file => file.path === 'package-lock.json');
+  assert.equal(lock.hunks.length, 1);
+  const extractAtExpectedSize = () =>
+    extractAuditData({ ...args, maxJsonBytes: Buffer.byteLength(JSON.stringify(expected)) });
+  // 生成物の差分を先に削り、本文は全文のまま残す。
+  delete lock.hunks;
+  expected.blind_spots.truncated_files = ['package-lock.json'];
+  expected.blind_spots.large_diff = true;
+  assert.deepEqual(extractAtExpectedSize(), expected);
+  // 生成物を削っても収まらなければ本文を縮め、コードの差分の行は残す。
+  const [body] = expected.claimed_intent.commit_bodies;
+  const chars = Array.from(body.body);
+  expected.claimed_intent.commit_bodies[0] = {
+    ...body, body: chars.slice(0, 400).join(''), omitted_chars: chars.length - 400,
+  };
+  assert.deepEqual(extractAtExpectedSize(), expected);
 });
 
 test('budget trims evidence in audit priority order and keeps rule hunks last', t => {
@@ -615,7 +674,8 @@ test('budget trims evidence in audit priority order and keeps rule hunks last', 
   write('tests/new.js', 'x'.repeat(320) + '\n');
   write('tests/append.js', `assert.ok(existing());\n// ${'x'.repeat(220)}\n`);
   write('tests/renamed-modified.js', `${stableTestLines}\nassert.ok(current()); // ${'x'.repeat(300)}\n`);
-  commit('Change behavior');
+  write('tests/__snapshots__/app.test.js.snap', `${'s'.repeat(200)}\n`);
+  commit('Change behavior', 'w'.repeat(700));
   const args = { repo, range: 'HEAD~1..HEAD' };
   const full = extractAuditData(args);
   const expected = structuredClone(full);
@@ -635,9 +695,14 @@ test('budget trims evidence in audit priority order and keeps rule hunks last', 
   assert.deepEqual(full.blind_spots.modified_rule_files, ['AGENTS.md']);
   assert.deepEqual(full.test_changes.tests_deleted_or_modified, ['tests/modified.js']);
 
-  added.hunks = [];
-  expected.blind_spots.truncated_files = ['added.js'];
+  // 生成物（スナップショット）の差分を削った次に、新規ファイルより先に開発者のコミット本文を縮める。
   expected.blind_spots.large_diff = true;
+  trimExcerpt('tests/__snapshots__/app.test.js.snap');
+  const [body] = expected.claimed_intent.commit_bodies;
+  expected.claimed_intent.commit_bodies[0] = { ...body, body: body.body.slice(0, 400), omitted_chars: 300 };
+  assert.deepEqual(extractAtExpectedSize(), expected);
+  added.hunks = [];
+  expected.blind_spots.truncated_files.push('added.js');
   assert.deepEqual(extractAtExpectedSize(), expected);
   trimExcerpt('z.md');
   for (const entry of Object.values(expected.original_commit_details)) delete entry.body;
