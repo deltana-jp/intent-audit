@@ -4,8 +4,9 @@ import { isGenerated } from './classify.mjs';
 
 // 削除ファイルの original_commits を減らすときに残す件数
 const KEPT_DELETED_FILE_COMMITS = 2;
-// 移設先の判定。前後の空白を除いて8文字以上の行だけを比べ、削除・変更された行と一致する追加行（重複を除く）が
-// 3行以上あり、それが追加行（同じく8文字以上・重複を除く）の3分の1以上か20行以上なら、その新規ファイルを移設先とみなす。
+// 移設先の判定。前後の空白を除いて8文字以上の行だけを比べる。削除・変更された行と一致する追加行（重複を除く）が
+// 3行以上あり、それが追加行（同じく8文字以上・重複を除く）の3分の1以上か20行以上なら、
+// その新規ファイルを移設先とみなす。
 const MOVED_LINE_MIN_LENGTH = 8;
 const MOVED_LINES_MIN = 3;
 const MOVED_LINES_ENOUGH = 20;
@@ -107,7 +108,10 @@ class Budget {
     }
   }
 
-  /** fields の各 entry[key] を、大きい順に収まるまで消す。ファイルを削るのではないので truncated_files には載せない。 */
+  /**
+   * fields の各 entry[key] を、大きい順に収まるまで消す。
+   * ファイルを削るのではないので、truncated_files には載せない。
+   */
   dropFields(fields) {
     const entries = fields.filter(({ entry, key }) => key in entry)
       // キーを消すと「,"key":値」が減る。{"key":値} より1バイト少ない。
@@ -194,7 +198,10 @@ function keepHunkLines(hunks, lineCount) {
   return result;
 }
 
-/** 移設先とみなす新規ファイルのパス。削除・変更された行の多くを引き継ぐ新規ファイルは、純粋な新規ファイルより後まで残す。 */
+/**
+ * 移設先とみなす新規ファイルのパス。削除・変更された行の多くを引き継ぐ新規ファイルは、
+ * 純粋な新規ファイルより後まで残す。
+ */
 function moveDestinationPaths(data) {
   const significant = lines => lines.map(line => line.trim()).filter(line => line.length >= MOVED_LINE_MIN_LENGTH);
   const files = [...data.code_changes, ...data.other_files];

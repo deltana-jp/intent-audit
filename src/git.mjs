@@ -42,7 +42,8 @@ function resolveCommit(repo, ref) {
   try {
     return git(repo, 'rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`).trim();
   } catch (error) {
-    throw new Error(`cannot resolve commit ${ref} locally; check the ref or fetch the relevant branch`, { cause: error });
+    const message = `cannot resolve commit ${ref} locally; check the ref or fetch the relevant branch`;
+    throw new Error(message, { cause: error });
   }
 }
 
@@ -63,7 +64,8 @@ export function resolveRange(repo, rangeSpec) {
   return { base, head, diffExpr: `${base}..${head}` };
 }
 
-// 外部 diff・textconv・色・差分アルゴリズム・インデントの扱い・サブモジュールの表示を、利用者の git 設定によらず固定する。
+// 外部 diff・textconv・色・差分アルゴリズム・インデントの扱い・サブモジュールの表示を、
+// 利用者の git 設定によらず固定する。
 const diffOptions = [
   '--find-renames', '--no-ext-diff', '--no-textconv', '--no-color',
   '--diff-algorithm=myers', '--no-indent-heuristic', '--submodule=short',

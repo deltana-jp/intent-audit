@@ -29,8 +29,18 @@ export const contractKeys = Object.values(contractTypes).map(({ key }) => key);
 
 // テストを無効にする記述（@Ignore・@Disabled・.skip(・xit( など）を含む追加行
 const testDisabledInAdded = /^\+.*(?:@Ignore\b|@Disabled\b|\.skip\s*\(|\b(?:xit|xtest|xdescribe)\s*\()/m;
-// DI（@Inject・@Provides など）とリフレクション（Class.forName など）の手がかり
-const hintPattern = /@(Provides|Binds(?:OptionalOf|Instance)?|Inject|Module|Component|Subcomponent|InstallIn)\b|\b(?:Class\.forName|getDeclaredField(?:s)?|getDeclaredMethod(?:s)?|getDeclaredConstructor(?:s)?|loadClass)\b/g;
+// DI のアノテーション（@Inject・@Provides など）と、リフレクションの呼び出し（Class.forName など）
+const diAnnotation = /@(Provides|Binds(?:OptionalOf|Instance)?|Inject|Module|Component|Subcomponent|InstallIn)\b/g;
+const reflectionCall =
+  /\b(?:Class\.forName|getDeclaredField(?:s)?|getDeclaredMethod(?:s)?|getDeclaredConstructor(?:s)?|loadClass)\b/g;
+// 宣言のキーワードに続く名前と、android:id の値（1行の中で出てくる順に拾うため、1つの正規表現にする）
+const declarationKeywords = [
+  'class', 'interface', 'object', 'fun', 'function', 'enum', 'struct', 'record', 'trait', 'type',
+];
+const declaration = new RegExp(
+  String.raw`(?:^|[\s;{])(?:${declarationKeywords.join('|')})\s+([$\p{ID_Start}][$\p{ID_Continue}]*)`
+  + String.raw`|\bandroid:id\s*=\s*['"]@\+?id\/([\w.]+)['"]`,
+  'gu');
 
 /**
  * file（diffNameStatus の1件）を data の該当する欄に加え、summary と blind_spots も更新する。
@@ -96,12 +106,15 @@ function addTestChange(tests, file, stat, { oldKind, newKind, diff, blame }) {
 
 /**
  * テストと文書・その他のファイルの欄に入れる記録（ファイルの情報・行数・hunks）。blamed があればそれを hunks にする。
- * blame しない hunk のキーは { header, added, removed } の順（blame したものは { header, removed, added, original_commits }）。
+ * blame しない hunk のキーは { header, added, removed } の順
+ * （blame したものは { header, removed, added, original_commits }）。
  */
 function fileExcerpt(file, diff, stats, blamed) {
   const { added, removed, binary } = stats;
   const excerpt = { ...file, added_lines: added, removed_lines: removed };
-  if (!binary) excerpt.hunks = blamed ?? parseHunks(diff).map(({ header, added, removed }) => ({ header, added, removed }));
+  if (!binary) {
+    excerpt.hunks = blamed ?? parseHunks(diff).map(({ header, added, removed }) => ({ header, added, removed }));
+  }
   return excerpt;
 }
 
@@ -141,15 +154,17 @@ function modifiedCodeChange(file, hunks) {
  * 削除されたコードの記録。diff の代わりに変更前の本文を hunk 1つに入れ（残す行がなければ hunks のキーなし）、
  * ファイル全体で書いた行の多いコミットを original_commits に載せる。生成物は本文の先頭だけ残す（truncated）。
  */
-function deletedCodeChange(target, file, binary, blameFailures) {
+function deletedCodeChange({ root, base }, file, binary, blameFailures) {
   const { path, status } = file;
-  const lines = binary ? [] : fileLines(showFile(target.root, target.base, path));
-  const kept = isGenerated(path) ? leadingLines(lines, DELETED_GENERATED_MAX_LINES, DELETED_GENERATED_MAX_CHARS) : lines;
+  const lines = binary ? [] : fileLines(showFile(root, base, path));
+  const kept = isGenerated(path)
+    ? leadingLines(lines, DELETED_GENERATED_MAX_LINES, DELETED_GENERATED_MAX_CHARS)
+    : lines;
   const change = {
     path, status, deleted_file: true, line_count: binary ? null : lines.length,
     removed_symbols: removedSymbols(lines),
     original_commits: lines.length
-      ? recordBlame(blameFailures, path, () => blameFileTopCommits(target.root, target.base, path, MAX_ORIGINAL_COMMITS))
+      ? recordBlame(blameFailures, path, () => blameFileTopCommits(root, base, path, MAX_ORIGINAL_COMMITS))
       : [],
     ...(kept.length ? { hunks: [{ header: `@@ -1,${lines.length} +0,0 @@`, removed: kept, added: [] }] } : {}),
   };
@@ -168,7 +183,8 @@ function leadingLines(lines, maxLines, maxChars) {
 }
 
 /**
- * diff の hunk ごとに、削除・変更された行を変更前（base）で blame し、その行を書いたコミットを original_commits に入れる。
+ * diff の hunk ごとに、削除・変更された行を変更前（base）で blame し、
+ * その行を書いたコミットを original_commits に入れる。
  * blame に失敗した hunk は original_commits を空にし、blame_failures に記録する。
  */
 function blamedHunks(target, file, diff, blameFailures) {
@@ -214,15 +230,19 @@ function uniqueCommits(hunks) {
 function reflectionHints(lines) {
   const hints = new Set();
   for (const line of lines) {
-    for (const [hint] of line.matchAll(hintPattern)) hints.add(hint);
+    for (const pattern of [diAnnotation, reflectionCall]) {
+      for (const [hint] of line.matchAll(pattern)) hints.add(hint);
+    }
   }
   return [...hints].sort();
 }
 
-/** lines の中の、class・fun・function などのキーワードに続く名前と android:id の値（コメント中のものも含む。出てきた順、重複なし）。 */
+/**
+ * lines の中の、class・fun・function などのキーワードに続く名前と android:id の値
+ * （コメント中のものも含む。出てきた順、重複なし）。
+ */
 function removedSymbols(lines) {
   const symbols = new Set();
-  const declaration = /(?:^|[\s;{])(?:class|interface|object|fun|function|enum|struct|record|trait|type)\s+([$\p{ID_Start}][$\p{ID_Continue}]*)|\bandroid:id\s*=\s*['"]@\+?id\/([\w.]+)['"]/gu;
   for (const line of lines) {
     for (const [, name, androidId] of line.matchAll(declaration)) symbols.add(name ?? androidId);
   }

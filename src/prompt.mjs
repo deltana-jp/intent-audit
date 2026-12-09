@@ -1,3 +1,6 @@
+// 監査 JSON から、LLM に渡す監査プロンプトを作る。
+
+/** data（監査 JSON）を末尾に付けた監査プロンプト。 */
 export function buildPrompt(data) {
   const context = [];
   if (data.blind_spots.reversed_range) {

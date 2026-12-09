@@ -54,7 +54,10 @@ export function readProjectRules(repo, base, rulesFile) {
 
 /** files（diffNameStatus の結果）のうち、変更前か変更後のパスがルールのファイルであるもののパス（重複なし）。 */
 export function modifiedRuleFiles(root, files, rulesFile) {
-  const explicitRulesPath = rulesFile === undefined ? undefined : relative(root, resolve(rulesFile)).split(sep).join('/');
+  // --rules のファイルは、リポジトリのルートからの / 区切りのパスにして比べる。
+  const explicitRulesPath = rulesFile === undefined
+    ? undefined
+    : relative(root, resolve(rulesFile)).split(sep).join('/');
   return [...new Set(files.flatMap(({ path, old_path: oldPath }) =>
     [path, oldPath].filter(candidate => candidate !== undefined && isRuleFile(candidate, explicitRulesPath)),
   ))];
@@ -69,7 +72,8 @@ export function collectOriginalCommitDetails(data) {
   const seen = new Set();
   const details = {};
   const files = [
-    ...data.code_changes, ...Object.values(data.contracts).flat(), ...data.test_changes.diff_excerpts, ...data.other_files,
+    ...data.code_changes, ...Object.values(data.contracts).flat(),
+    ...data.test_changes.diff_excerpts, ...data.other_files,
   ];
   for (const file of files) {
     for (const { original_commits: commits = [] } of [file, ...(file.hunks ?? [])]) {
@@ -107,7 +111,8 @@ export function resolveOriginalIssues(data) {
   for (const number of [...numbers].slice(0, MAX_RESOLVED_ISSUES)) {
     try {
       const { kind, title, state, body, url } = issueOrPullRequest(data.repo, number);
-      data.resolved_issues.push({ number, kind, title, state, body_excerpt: excerpt(body ?? '', ISSUE_BODY_CHARS), url });
+      const bodyExcerpt = excerpt(body ?? '', ISSUE_BODY_CHARS);
+      data.resolved_issues.push({ number, kind, title, state, body_excerpt: bodyExcerpt, url });
     } catch (error) {
       (data.blind_spots.issue_lookup_failures ??= []).push({ number, reason: error.message });
     }

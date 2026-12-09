@@ -146,7 +146,9 @@ export async function runAudit({ prompt, runner, model, provider }) {
   switch (runner) {
     case 'claude': {
       // 組み込みツールと MCP サーバーを使わせず、許可を求めず（許可のないツールは拒否）、セッションを保存しない。
-      const args = ['-p', '--no-session-persistence', '--permission-mode', 'dontAsk', '--tools', '', '--strict-mcp-config'];
+      const args = [
+        '-p', '--no-session-persistence', '--permission-mode', 'dontAsk', '--tools', '', '--strict-mcp-config',
+      ];
       if (model) args.push('--model', model);
       return runCommand('claude', args, prompt);
     }

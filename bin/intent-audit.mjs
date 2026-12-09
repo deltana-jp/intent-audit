@@ -118,8 +118,9 @@ function appendAuditNotes(result, data) {
   const notes = [];
   if (truncated.length) {
     const paths = truncated.slice(0, LISTED_TRUNCATED_FILES).map(path => JSON.stringify(path)).join('、');
-    notes.push(`- 差分の一部を省略したファイルは ${truncated.length} 件です（先頭${LISTED_TRUNCATED_FILES}件までを表示）。`
-      + `${paths}。詳細を含めるには --max-json-bytes を増やしてください。`);
+    notes.push(`- 差分の一部を省略したファイルは ${truncated.length} 件です`
+      + `（先頭${LISTED_TRUNCATED_FILES}件までを表示）。${paths}。`
+      + '詳細を含めるには --max-json-bytes を増やしてください。');
   }
   if (budget_exceeded) {
     notes.push('- 切り詰め後も JSON が上限を超えています。必要に応じて --max-json-bytes を増やしてください。');

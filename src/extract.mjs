@@ -20,7 +20,9 @@ const LARGE_DIFF_LINES = 1000;
 export function extractAuditData({
   repo, range, claim, prTitle, prBody, rulesFile, maxJsonBytes = DEFAULT_MAX_JSON_BYTES, resolveIssues = false,
 }) {
-  if (!Number.isSafeInteger(maxJsonBytes) || maxJsonBytes < 1) throw new Error('maxJsonBytes must be a positive integer');
+  if (!Number.isSafeInteger(maxJsonBytes) || maxJsonBytes < 1) {
+    throw new Error('maxJsonBytes must be a positive integer');
+  }
 
   const root = repositoryRoot(repo);
   const { base, head, diffExpr } = resolveRange(root, range);
@@ -43,7 +45,8 @@ export function extractAuditData({
     code_changes: [],
     other_files: [],
     test_changes: {
-      files: [], added_lines: 0, removed_lines: 0, tests_deleted_or_modified: [], zero_test_changes: true, diff_excerpts: [],
+      files: [], added_lines: 0, removed_lines: 0, tests_deleted_or_modified: [], zero_test_changes: true,
+      diff_excerpts: [],
     },
     blind_spots: {
       binary_files: [], renamed_files: [], truncated_files: [], di_or_reflection_hints: [], large_diff: false,
