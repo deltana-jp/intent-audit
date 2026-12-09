@@ -201,6 +201,9 @@ test('CLI uses GitHub PR metadata and a three-dot range unless explicitly overri
     [missingRefEnv, /cannot resolve commit 1{40} locally.*fetch/],
     [{ ...env, AUDIT_TEST_GH_UNAUTHENTICATED: '1' }, /GitHub CLI authentication.*gh auth login/],
     [{ ...env, AUDIT_TEST_GH_HANG: '1', INTENT_AUDIT_GH_TIMEOUT_MS: '250' }, /gh pr view 42: .*ETIMEDOUT/],
+    ...['null', '[]', '"text"', 'not json'].map(output => [
+      { ...env, AUDIT_TEST_PR: output }, /^intent-audit: gh pr view 42: output is not a JSON object\n$/,
+    ]),
   ]) {
     const failed = run(args, { env: failureEnv, timeout: 5000 });
     assert.equal(failed.status, 1);
@@ -531,6 +534,10 @@ test('--resolve-issues prefers code references, deduplicates numbers and continu
     assert.deepEqual([verb, flag, fields], ['view', '--json', 'number,title,body,state,url']);
     appendFileSync(${JSON.stringify(log)}, kind + ' ' + rawNumber + '\\n');
     const number = Number(rawNumber);
+    if (number === 21 && process.env.AUDIT_TEST_GH_BAD_OUTPUT) {
+      writeSync(1, kind === 'issue' ? 'null' : 'not json');
+      return;
+    }
     if (number === 23 && process.env.AUDIT_TEST_GH_HANG) {
       setInterval(() => {}, 1000);
       return;
@@ -610,4 +617,16 @@ test('--resolve-issues prefers code references, deduplicates numbers and continu
   const [failure] = timeoutData.blind_spots.issue_lookup_failures;
   assert.equal(failure.number, 23);
   assert.match(failure.reason, /gh issue view: .*ETIMEDOUT \/ gh pr view: .*ETIMEDOUT/);
+
+  // gh の出力が JSON のオブジェクトでなければ、引けなかったものとして記録する。
+  const badOutput = run([...args, '--resolve-issues'], {
+    ...options, env: { ...options.env, AUDIT_TEST_GH_BAD_OUTPUT: '1' },
+  });
+  assert.equal(badOutput.status, 0, badOutput.stderr);
+  const badData = JSON.parse(badOutput.stdout);
+  assert.deepEqual(badData.resolved_issues.map(({ number }) => number), [22, 24, 25]);
+  assert.deepEqual(badData.blind_spots.issue_lookup_failures, [
+    { number: 21, reason: 'gh issue view: output is not a JSON object / gh pr view: output is not a JSON object' },
+    { number: 23, reason: 'gh issue view: fixture lookup failure / gh pr view: fixture lookup failure' },
+  ]);
 });

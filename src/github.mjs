@@ -14,15 +14,30 @@ function failureDetail(error) {
   return error.stderr?.trim().split('\n')[0] || error.message.split('\n')[0];
 }
 
+/** gh が出力した JSON のオブジェクトを読む。JSON として読めないか、オブジェクトでなければエラーにする。 */
+function parseObject(output) {
+  let value;
+  try {
+    value = JSON.parse(output);
+  } catch {
+    // 読めなければ、下でオブジェクトでないものと同じエラーにする。
+  }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('output is not a JSON object');
+  }
+  return value;
+}
+
 /**
  * PR のタイトル・本文と、比較範囲 "<base>...<head>" を取得する。
  * base / head のコミット ID が欠けているか不正なら、range は undefined になる。
  * timeout は gh の待ち時間（ミリ秒、省略時は既定値）。
  */
 export function pullRequest(repo, number, timeout) {
-  let output;
+  let metadata;
   try {
-    output = gh(repo, ['pr', 'view', String(number), '--json', 'title,body,baseRefOid,headRefOid'], timeout);
+    const output = gh(repo, ['pr', 'view', String(number), '--json', 'title,body,baseRefOid,headRefOid'], timeout);
+    metadata = parseObject(output);
   } catch (error) {
     if (error.code === 'ENOENT') {
       throw new Error('--gh-pr requires GitHub CLI (gh) on PATH', { cause: error });
@@ -33,7 +48,6 @@ export function pullRequest(repo, number, timeout) {
     throw new Error(`gh pr view ${number}: ${failureDetail(error)}`, { cause: error });
   }
 
-  const metadata = JSON.parse(output);
   const { title, body, baseRefOid, headRefOid } = metadata;
   const range = commitId.test(baseRefOid) && commitId.test(headRefOid) ? `${baseRefOid}...${headRefOid}` : undefined;
   return { title, body, range };
@@ -49,7 +63,7 @@ export function issueOrPullRequest(repo, number, timeout) {
   for (const kind of ['issue', 'pr']) {
     try {
       const output = gh(repo, [kind, 'view', String(number), '--json', 'number,title,body,state,url'], timeout);
-      const item = JSON.parse(output);
+      const item = parseObject(output);
       return { ...item, kind: item.url?.includes('/pull/') ? 'pr' : kind };
     } catch (error) {
       failures.push(`gh ${kind} view: ${failureDetail(error)}`);
