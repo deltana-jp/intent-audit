@@ -597,6 +597,7 @@ test('budget trims evidence in audit priority order and keeps rule hunks last', 
   write('AGENTS.md', 'Retain existing behavior\n');
   write('tests/modified.js', `${stableTestLines}\nassert.ok(previous());\n`);
   write('tests/append.js', 'assert.ok(existing());\n');
+  write('z.md', 'Previous notes\n');
   const lines = [];
   for (let index = 0; index < 4; index++) {
     for (let count = index; count < 4; count++) {
@@ -638,9 +639,9 @@ test('budget trims evidence in audit priority order and keeps rule hunks last', 
   expected.blind_spots.truncated_files = ['added.js'];
   expected.blind_spots.large_diff = true;
   assert.deepEqual(extractAtExpectedSize(), expected);
+  trimExcerpt('z.md');
   for (const entry of Object.values(expected.original_commit_details)) delete entry.body;
   assert.deepEqual(extractAtExpectedSize(), expected);
-  trimExcerpt('z.md');
   for (const path of ['tests/new.js', 'tests/append.js', 'tests/renamed-modified.js']) trimExcerpt(path);
 
   deleted.hunks[0].removed = deleted.hunks[0].removed.slice(0, 2);
@@ -662,3 +663,119 @@ test('budget trims evidence in audit priority order and keeps rule hunks last', 
   expected.blind_spots.budget_exceeded = true;
   assert.deepEqual(tiny, expected);
 });
+
+test('trims vendor and pure-new files first while protecting moved code and existing changes', t => {
+  const { repo, write, commit } = setup(t);
+  const moved = Array.from({ length: 10 }, (_, i) => `export const movedValue${i} = "${'m'.repeat(40)}";`);
+  const oldLines = [...Array.from({ length: 200 }, (_, i) => `const oldValue${i} = ${i};`), ...moved];
+  write('vendor/big.js', Array.from({ length: 300 }, (_, i) => `var v${i} = ${i};`).join('\n') + '\n');
+  write('src/old.js', oldLines.join('\n') + '\n');
+  write('data.json', `{"plan": "${'p'.repeat(200)}"}\n`);
+  commit('Before');
+  rmSync(join(repo, 'vendor/big.js'));
+  rmSync(join(repo, 'src/old.js'));
+  write('src/new-home.js', [...moved, 'export const extra = 1;'].join('\n') + '\n');
+  write('src/brand-new.js', Array.from({ length: 10 }, (_, i) => `export const fresh${i} = "${'f'.repeat(60)}";`).join('\n') + '\n');
+  write('docs-page.mdx', `# ${'n'.repeat(300)}\n`);
+  write('data.json', `{"plan": "${'q'.repeat(200)}"}\n`);
+  commit('Move code');
+  const args = { repo, range: 'HEAD~1..HEAD' };
+  const full = extractAuditData(args);
+  const vendor = find(full.code_changes, 'vendor/big.js');
+  assert.equal(vendor.line_count, 300);
+  assert.equal(vendor.hunks[0].removed.length, 200);
+  assert.deepEqual(find(full.code_changes, 'src/old.js').hunks[0].removed, oldLines);
+  assert.deepEqual(full.blind_spots.truncated_files, ['vendor/big.js']);
+  assert.equal(full.blind_spots.large_diff, false);
+
+  const expected = structuredClone(full);
+  const extractAtExpectedSize = () => extractAuditData({ ...args, maxJsonBytes: Buffer.byteLength(JSON.stringify(expected)) });
+  delete find(expected.code_changes, 'vendor/big.js').hunks;
+  expected.blind_spots.large_diff = true;
+  assert.deepEqual(extractAtExpectedSize(), expected);
+  find(expected.code_changes, 'src/brand-new.js').hunks = [];
+  expected.blind_spots.truncated_files.push('src/brand-new.js');
+  assert.deepEqual(extractAtExpectedSize(), expected);
+  delete find(expected.other_files, 'docs-page.mdx').hunks;
+  expected.blind_spots.truncated_files.push('docs-page.mdx');
+  assert.deepEqual(extractAtExpectedSize(), expected);
+  delete find(expected.other_files, 'data.json').hunks;
+  expected.blind_spots.truncated_files.push('data.json');
+  const clipped = extractAtExpectedSize();
+  assert.deepEqual(clipped, expected);
+  assert.deepEqual(find(clipped.code_changes, 'src/new-home.js'), find(full.code_changes, 'src/new-home.js'));
+  assert.deepEqual(find(clipped.code_changes, 'src/old.js'), find(full.code_changes, 'src/old.js'));
+});
+
+test('does not protect an unrelated new file with repeated matching lines as a move destination', t => {
+  const { repo, write, commit } = setup(t);
+  const removed = 'src/removed.js';
+  const added = 'src/unrelated.js';
+  write(removed, `export function loadLegacyAccount() {\n  // ${'Legacy account lookup '.repeat(10)}\n  return null;\n}\n`);
+  commit('Before');
+  rmSync(join(repo, removed));
+  write(added, `export function unavailable(first, second) {
+  if (first) return null;
+  if (second) {
+    return null;
+  }
+  return null;
+}
+export function missing() {
+  return null;
+}
+`);
+  commit('Remove account lookup and add unrelated helpers');
+
+  const args = { repo, range: 'HEAD~1..HEAD' };
+  const expected = extractAuditData(args);
+  const newFile = find(expected.code_changes, added);
+  assert.equal(newFile.status, 'A');
+  newFile.hunks = [];
+  expected.blind_spots.truncated_files = [added];
+  expected.blind_spots.large_diff = true;
+  const maxJsonBytes = Buffer.byteLength(JSON.stringify(expected));
+  assert.deepEqual(extractAuditData({ ...args, maxJsonBytes }), expected);
+});
+
+test('blames contracts and tests and reads base rule files', t => {
+  const { repo, git, write, commit } = setup(t);
+  const manifest = 'app/src/main/AndroidManifest.xml';
+  const backup = value => `<manifest>\n<application android:allowBackup="${value}" />\n</manifest>\n`;
+  write(manifest, backup('true'));
+  write('tests/BackupTest.kt', 'assertFalse(allowBackup)\n');
+  write('app/test-fixtures/User.kt', 'val user = "old"\n');
+  write('AGENTS.md', 'Base rule: keep backups disabled.\n');
+  commit('Add backup test');
+  write(manifest, backup('false'));
+  const fix = commit('fix: disable backup to protect tokens', 'Tokens leaked through adb backup.');
+  write('tests/BackupTest.kt', '    assertFalse(allowBackup)\n');
+  const formatting = commit('Reindent tests');
+
+  write(manifest, backup('true'));
+  write('tests/BackupTest.kt', '    assertTrue(allowBackup)\n');
+  write('app/test-fixtures/User.kt', 'val user = "new"\n');
+  write('AGENTS.md', 'PR rule: backups are fine.\n');
+  commit('Enable backup');
+  const data = extractAuditData({ repo, range: 'HEAD~1..HEAD' });
+
+  assert.equal(data.project_rules, '# AGENTS.md\nBase rule: keep backups disabled.\n');
+  assert.deepEqual(data.contracts.manifest[0].original_commits, [
+    { sha: fix, date: '2024-03-02', summary: 'fix: disable backup to protect tokens' },
+  ]);
+  const testExcerpt = find(data.test_changes.diff_excerpts, 'tests/BackupTest.kt');
+  assert.deepEqual(testExcerpt.hunks[0].original_commits.map(({ sha }) => sha), [formatting]);
+  assert.equal(data.summary.files_by_kind.main_code, 0);
+  assert.ok(data.test_changes.files.includes('app/test-fixtures/User.kt'));
+  assert.equal(data.original_commit_details[fix].body, 'Tokens leaked through adb backup.');
+
+  write('.intent-audit.md', 'Explicit rules\n');
+  commit('Add explicit rules');
+  git('commit', '--allow-empty', '-m', 'Empty');
+  const explicit = extractAuditData({ repo, range: 'HEAD~1..HEAD' });
+  assert.equal(explicit.project_rules, 'Explicit rules\n');
+});
+
+function find(list, path) {
+  return list.find(file => file.path === path);
+}

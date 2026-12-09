@@ -31,15 +31,31 @@ function classify(path) {
   if (!sourceFile.test(name) && (/(?:^|\/)(?:docs|documentation)\//i.test(path) ||
       /\.(?:md|markdown|rst|adoc)$/i.test(name) ||
       /^(?:readme|license|changelog|contributing|notice)(?:\.|$)/i.test(name))) return 'docs';
-  if (/(?:^|\/)(?:__tests__|tests?|specs?|androidTest|testFixtures|commonTest|jvmTest|integrationTest|e2e)\//i.test(path) ||
+  if (/(?:^|\/)(?:__tests__|tests?|specs?|androidTest|test[-_]?fixtures|fixtures|__fixtures__|__mocks__|__snapshots__|testdata|commonTest|jvmTest|integrationTest|e2e)\//i.test(path) ||
       /(?:[._-](?:test|spec)|Tests?|Spec)\.[^.]+$/.test(name) ||
       /^test_[^/]+\.[^.]+$/i.test(name)) return 'test_code';
   return sourceFile.test(name) ? 'main_code' : 'other';
 }
 
 function readRules(repo, base, rulesFile) {
-  const contents = rulesFile === undefined ? showFile(repo, base, rulesPath) : readFileSync(rulesFile, 'utf8');
+  let contents = rulesFile === undefined ? showFile(repo, base, rulesPath) : readFileSync(rulesFile, 'utf8');
+  if (contents === null) {
+    // .intent-audit.md がなければ、比較元の AGENTS.md / CLAUDE.md を使う（PR 内での書き換えは効かせない）。
+    const sections = [...ruleNames].map(name => [name, showFile(repo, base, name)])
+      .filter(([, text]) => text !== null).map(([name, text]) => `# ${name}\n${text}`);
+    contents = sections.length ? sections.join('\n') : null;
+  }
   return contents === null ? null : Array.from(contents).slice(0, 4000).join('');
+}
+
+const generatedPath = /(?:^|\/)(?:vendor|node_modules|third[-_]party|dist|generated|__generated__)\/|\.min\.(?:js|css|mjs)$|\.(?:map|snap)$|(?:^|\/)(?:package-lock\.json|yarn\.lock|pnpm-lock\.yaml|gradle\.lockfile)$/i;
+
+function uniqueCommits(hunks) {
+  const commits = new Map();
+  for (const { original_commits: list = [] } of hunks) {
+    for (const commit of list) if (!commits.has(commit.sha)) commits.set(commit.sha, commit);
+  }
+  return [...commits.values()].slice(0, 5);
 }
 
 const hintPattern = /@(Provides|Binds(?:OptionalOf|Instance)?|Inject|Module|Component|Subcomponent|InstallIn)\b|\b(?:Class\.forName|getDeclaredField(?:s)?|getDeclaredMethod(?:s)?|getDeclaredConstructor(?:s)?|loadClass)\b/g;
@@ -96,20 +112,33 @@ function blamedHunks(repo, base, file, diff, blameFailures) {
   });
 }
 
+// 巨大な vendor・minified ファイル1本の削除で予算を食い潰さないよう、削除ファイル本文は先頭だけ残す。
+function deletedBody(lines, maxLines = 200, maxChars = 16000) {
+  let chars = 0;
+  let count = 0;
+  while (count < lines.length && count < maxLines && chars + lines[count].length <= maxChars) {
+    chars += lines[count].length;
+    count += 1;
+  }
+  return count === lines.length ? lines : lines.slice(0, count);
+}
+
 function codeChange(repo, base, file, diff, binary, blameFailures) {
   const { status, path } = file;
   if (status === 'D') {
     const contents = binary ? null : showFile(repo, base, path);
     const lines = fileLines(contents);
+    const kept = generatedPath.test(path) ? deletedBody(lines) : lines;
     return {
       change: {
         path, status, deleted_file: true, line_count: binary ? null : lines.length,
         removed_symbols: removedSymbols(lines),
         original_commits: lines.length
           ? recordBlame(blameFailures, path, () => blameFileTopCommits(repo, base, path, 5)) : [],
-        ...(lines.length ? { hunks: [{ header: `@@ -1,${lines.length} +0,0 @@`, removed: lines, added: [] }] } : {}),
+        ...(kept.length ? { hunks: [{ header: `@@ -1,${lines.length} +0,0 @@`, removed: kept, added: [] }] } : {}),
       },
       hints: reflectionHints(lines),
+      truncated: kept.length < lines.length,
     };
   }
 
@@ -153,7 +182,10 @@ const technicalReferences = new Set([
 function collectOriginalCommitDetails(data) {
   const seen = new Set();
   const details = {};
-  for (const file of [...data.code_changes, ...data.other_files]) {
+  const files = [
+    ...data.code_changes, ...Object.values(data.contracts).flat(), ...data.test_changes.diff_excerpts, ...data.other_files,
+  ];
+  for (const file of files) {
     for (const { original_commits: commits = [] } of [file, ...(file.hunks ?? [])]) {
       for (const { sha, date, summary } of commits) {
         if (seen.has(sha)) continue;
@@ -231,11 +263,28 @@ function fitChange(change, availableBytes) {
   return best;
 }
 
+// 削除・変更された行の多くを引き継ぐ新規ファイルは移設先とみなし、純粋な新規ファイルより後まで残す。
+function replacementPaths(data) {
+  const significant = lines => lines.map(line => line.trim()).filter(line => line.length >= 8);
+  const files = [...data.code_changes, ...data.other_files];
+  const removed = new Set(files.filter(file => file.status !== 'A')
+    .flatMap(file => significant((file.hunks ?? []).flatMap(hunk => hunk.removed))));
+  const paths = new Set();
+  for (const file of files) {
+    if (file.status !== 'A') continue;
+    const added = new Set(significant((file.hunks ?? []).flatMap(hunk => hunk.added)));
+    let moved = 0;
+    for (const line of added) if (removed.has(line)) moved += 1;
+    if (moved >= 3 && (moved * 3 >= added.size || moved >= 20)) paths.add(file.path);
+  }
+  return paths;
+}
+
 function fitToBudget(data, maxBytes) {
   let bytes = jsonBytes(data);
   if (bytes <= maxBytes) return;
   const blind = data.blind_spots;
-  const truncated = new Set();
+  const truncated = new Set(blind.truncated_files);
   const recordTruncation = path => {
     if (!truncated.has(path)) {
       bytes += jsonBytes(path) + (truncated.size ? 1 : 0);
@@ -266,7 +315,20 @@ function fitToBudget(data, maxBytes) {
 
   const ruleFiles = new Set(blind.modified_rule_files);
   const isRuleFile = file => ruleFiles.has(file.path) || (file.old_path !== undefined && ruleFiles.has(file.old_path));
-  trimHunks(data.code_changes, true, change => change.status === 'A');
+  const replacements = replacementPaths(data);
+  const isGenerated = file => generatedPath.test(file.path);
+  const isPureNew = file => file.status === 'A' && !replacements.has(file.path);
+  const excerpts = data.test_changes.diff_excerpts;
+
+  trimHunks(data.code_changes, true, change => isGenerated(change) && !change.deleted_file);
+  trimHunks(data.code_changes, false, change => isGenerated(change) && change.deleted_file);
+  trimHunks(data.other_files, false, file => isGenerated(file) && !isRuleFile(file));
+  trimHunks(excerpts, false, isGenerated);
+  trimHunks(data.code_changes, true, isPureNew);
+  trimHunks(data.other_files, false, file => isPureNew(file) && !isRuleFile(file));
+
+  trimHunks(data.other_files, false, file => file.status !== 'A' && !isRuleFile(file));
+  trimHunks(data.other_files, false, file => replacements.has(file.path) && !isRuleFile(file));
 
   const bodies = [
     ...Object.values(data.original_commit_details).map(entry => ({ entry, key: 'body' })),
@@ -280,12 +342,12 @@ function fitToBudget(data, maxBytes) {
     bytes -= size;
   }
 
-  trimHunks(data.other_files, false, file => !isRuleFile(file));
   const modifiedTests = new Set(data.test_changes.tests_deleted_or_modified);
   const isModifiedTest = file => modifiedTests.has(file.old_path ?? file.path);
-  trimHunks(data.test_changes.diff_excerpts, false, file => !isModifiedTest(file));
-  trimHunks(data.test_changes.diff_excerpts, false, isModifiedTest);
+  trimHunks(excerpts, false, file => !isModifiedTest(file));
+  trimHunks(excerpts, false, isModifiedTest);
   trimHunks(data.code_changes, false, change => change.deleted_file);
+
   if (bytes > maxBytes) {
     const deleted = data.code_changes.filter(change => change.deleted_file);
     for (const [key, keep] of [['removed_symbols', 0], ['original_commits', 2]]) {
@@ -302,7 +364,7 @@ function fitToBudget(data, maxBytes) {
       }
     }
   }
-  trimHunks(data.code_changes, true, change => !change.deleted_file && change.status !== 'A');
+  trimHunks(data.code_changes, true, change => !change.deleted_file);
   trimHunks(data.other_files, false, isRuleFile);
   blind.truncated_files = [...truncated];
   if (jsonBytes(data) > maxBytes) blind.budget_exceeded = true;
@@ -379,10 +441,12 @@ export function extractAuditData({
     const diff = !binary && (contractKinds.length || hasTests || otherKind || (hasCode && status !== 'D'))
       ? diffFile(root, diffExpr, path, oldPath)
       : '';
+    let blamed;
+    const blame = () => blamed ??= blamedHunks(root, base, file, diff, blind.blame_failures);
 
     if (hasTests) {
       tests.files.push(path);
-      tests.diff_excerpts.push(fileExcerpt(file, diff, stat));
+      tests.diff_excerpts.push(fileExcerpt(file, diff, stat, removed > 0 ? blame() : undefined));
       tests.added_lines += added;
       tests.removed_lines += removed;
       const testDisabledInAdded = diff && /^\+.*(?:@Ignore\b|@Disabled\b|\.skip\s*\(|\b(?:xit|xtest|xdescribe)\s*\()/m.test(diff);
@@ -392,9 +456,8 @@ export function extractAuditData({
     }
 
     if (otherKind) {
-      const blame = removed > 0 && (isImportantDocument(path) || isImportantDocument(oldPath ?? path));
-      const hunks = blame ? blamedHunks(root, base, file, diff, blind.blame_failures) : undefined;
-      data.other_files.push({ ...fileExcerpt(file, diff, stat, hunks), kind: otherKind });
+      const important = removed > 0 && (isImportantDocument(path) || isImportantDocument(oldPath ?? path));
+      data.other_files.push({ ...fileExcerpt(file, diff, stat, important ? blame() : undefined), kind: otherKind });
     }
 
     for (const contractKind of contractKinds) {
@@ -403,15 +466,18 @@ export function extractAuditData({
       const after = newKind === contractKind ? showFile(root, head, path) : null;
       const contractPath = newKind === contractKind ? path : (oldPath ?? path);
       const contractDiff = oldPath && oldKind !== newKind ? sideDiff(before, after) : diff;
+      const originalCommits = removed > 0 ? uniqueCommits(blame()) : [];
       contracts[contractKeys[contractKind]].push({
         ...file, ...contractChange(contractKind, contractPath, before, after, contractDiff),
+        ...(originalCommits.length ? { original_commits: originalCommits } : {}),
       });
     }
 
     if (hasCode) {
-      const { change, hints } = codeChange(root, base, file, diff, binary, blind.blame_failures);
+      const { change, hints, truncated } = codeChange(root, base, file, diff, binary, blind.blame_failures);
       codeChanges.push(change);
       if (hints.length) blind.di_or_reflection_hints.push({ path, hints });
+      if (truncated) blind.truncated_files.push(path);
     }
   }
   tests.zero_test_changes = tests.files.length === 0;

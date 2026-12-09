@@ -52,8 +52,13 @@ const providers = {
     request: (model, prompt, key) => ({
       url: 'https://api.anthropic.com/v1/messages',
       headers: { 'x-api-key': key, 'anthropic-version': '2023-06-01' },
-      body: { model, max_tokens: 16384, messages: [{ role: 'user', content: prompt }] },
+      body: {
+        model, max_tokens: 16384, messages: [{ role: 'user', content: prompt }],
+        // effort に対応しないモデルもあるため、既定モデルのときだけ明示する。
+        ...(model === 'claude-opus-5-5' ? { output_config: { effort: 'high' } } : {}),
+      },
     }),
+    refused: result => result.stop_reason === 'refusal',
     truncated: result => result.stop_reason === 'max_tokens' ? result.stop_reason : null,
     output: result => result.content?.filter(part => part.type === 'text').map(part => part.text),
   },
@@ -107,6 +112,7 @@ async function runApi(prompt, model, provider) {
     throw new Error(`${name} API: HTTP ${response.status}${detail ? `: ${detail}` : ''}`);
   }
   const result = await response.json();
+  if (config.refused?.(result)) throw new Error(`${name} API: the model refused to complete the audit`);
   const truncated = config.truncated(result);
   if (truncated !== null) throw new Error(`${name} API: incomplete response (${truncated})`);
   const output = config.output(result)?.join('');

@@ -297,8 +297,9 @@ test('CLI sends API requests with the selected provider and detects API keys', t
         assert.equal(body.model, process.env.AUDIT_TEST_ANTHROPIC_MODEL ?? 'anthropic-model');
         assert.equal(body.max_tokens, 16384);
         assert.match(body.messages[0].content, /### 判断が必要な点/);
+        assert.deepEqual(body.output_config, body.model === 'claude-opus-5-5' ? { effort: 'high' } : undefined);
         return Response.json({
-          stop_reason: truncated ? 'max_tokens' : 'end_turn',
+          stop_reason: process.env.AUDIT_TEST_REFUSAL ? 'refusal' : truncated ? 'max_tokens' : 'end_turn',
           content: [{ type: 'thinking', thinking: 'internal' }, { type: 'text', text: 'anthropic audit' }],
         });
       }
@@ -339,6 +340,12 @@ test('CLI sends API requests with the selected provider and detects API keys', t
     assert.equal(partial.stdout, '');
     assert.ok(partial.stderr.includes(`${provider} API: incomplete response (${reason})`), partial.stderr);
   }
+  const refused = run(['--runner', 'api'], {
+    cwd: repo, env: { ...env, ANTHROPIC_API_KEY: 'anthropic-test', AUDIT_TEST_ANTHROPIC_MODEL: 'claude-opus-5-5', AUDIT_TEST_REFUSAL: '1' },
+  }, ['--import', preload]);
+  assert.equal(refused.status, 1);
+  assert.equal(refused.stdout, '');
+  assert.match(refused.stderr, /anthropic API: the model refused to complete the audit/);
   const missing = run(['--runner', 'api'], { cwd: repo, env }, ['--import', preload]);
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /set ANTHROPIC_API_KEY/);
@@ -510,6 +517,11 @@ test('--resolve-issues prefers code references, deduplicates numbers and continu
     assert.equal(clipped.status, 0, clipped.stderr);
     assert.deepEqual(JSON.parse(clipped.stdout), expected);
   };
+  // 元コミットや Issue の本文は、既存ドキュメントの差分より後まで残す。
+  delete expected.other_files[0].hunks;
+  expected.blind_spots.truncated_files = ['README.md'];
+  expected.blind_spots.large_diff = true;
+  assertAtExpectedSize();
   for (const issue of expected.resolved_issues) delete issue.body_excerpt;
   assertAtExpectedSize();
   for (const entry of Object.values(expected.original_commit_details)) delete entry.body;
