@@ -20,7 +20,7 @@ const help = `Usage: intent-audit [range] [options]
   --pr-title <text>           Pull request title
   --pr-body <text>            Pull request description
   --rules <file>              Project rules (default: .intent-audit.md from the resolved base)
-  --max-json-bytes <n>        JSON budget (default: 45000)
+  --max-json-bytes <n>        JSON budget (default: 150000)
   --out <file>                Write result to a file
   --help                      Show this help
 `;

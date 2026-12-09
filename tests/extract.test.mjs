@@ -220,13 +220,14 @@ test('byte budget truncates surviving code hunks from largest to smallest', t =>
   const { repo, write, commit } = setup(t);
   write('package.json', '{"version":"1"}\n');
   write('src/large.js', 'const previous = true;\n');
+  write('src/small.js', 'const existing = true;\n');
   commit('Before');
   write('package.json', '{"version":"2"}\n');
   write('src/large.js', [
     'const hint = Class.forName("example");',
     ...Array.from({ length: 20 }, (_, index) => `const line${index} = "${'意'.repeat(80)}";`),
   ].join('\n') + '\n');
-  write('src/small.js', 'const small = true;\n');
+  write('src/small.js', 'const existing = true;\nconst small = true;\n');
   commit('After');
   const args = { repo, range: 'HEAD~1..HEAD', claim: '変更意図' };
   const full = extractAuditData(args);
@@ -251,13 +252,29 @@ test('byte budget truncates surviving code hunks from largest to smallest', t =>
   assert.deepEqual(tooSmall.blind_spots.truncated_files, ['src/large.js', 'src/small.js']);
   assert.deepEqual(tooSmall.code_changes, [
     { path: 'src/large.js', status: 'M', hunks: [] },
-    { path: 'src/small.js', status: 'A', hunks: [] },
+    { path: 'src/small.js', status: 'M', hunks: [] },
   ]);
   assert.equal(tooSmall.blind_spots.budget_exceeded, true);
   for (const key of ['contracts', 'claimed_intent', 'test_changes', 'summary']) {
     assert.deepEqual(clipped[key], full[key]);
     assert.deepEqual(tooSmall[key], full[key]);
   }
+});
+
+test('uses a 150000-byte JSON budget by default', t => {
+  const { repo, write, commit } = setup(t);
+  write('app.js', 'const existing = true;\n');
+  commit('Before');
+  write('added.js', `// ${'x'.repeat(1000)}\n`.repeat(160));
+  commit('Add code');
+  const args = { repo, range: 'HEAD~1..HEAD' };
+  const full = extractAuditData({ ...args, maxJsonBytes: 200000 });
+  assert.ok(Buffer.byteLength(JSON.stringify(full)) > 150000);
+  const data = extractAuditData(args);
+  assert.deepEqual(data, extractAuditData({ ...args, maxJsonBytes: 150000 }));
+  assert.deepEqual(data.blind_spots.truncated_files, ['added.js']);
+  const bytes = Buffer.byteLength(JSON.stringify(data));
+  assert.ok(bytes > 45000 && bytes <= 150000);
 });
 
 test('keeps the rename source when the budget cannot fit any code hunk', t => {
@@ -573,10 +590,12 @@ test('keeps up to ten claimed bodies and extracts references from full original 
   });
 });
 
-test('budget cuts deleted code hunks before bodies, other and test hunks, deleted code details and surviving code', t => {
+test('budget trims evidence in audit priority order and keeps rule hunks last', t => {
   const { repo, write, commit } = setup(t);
   write('app.js', 'const previous = true;\n');
   write('AGENTS.md', 'Retain existing behavior\n');
+  write('tests/modified.js', 'assert.ok(previous());\n');
+  write('tests/append.js', 'assert.ok(existing());\n');
   const lines = [];
   for (let index = 0; index < 4; index++) {
     for (let count = index; count < 4; count++) {
@@ -587,40 +606,57 @@ test('budget cuts deleted code hunks before bodies, other and test hunks, delete
   }
   rmSync(join(repo, 'removed.js'));
   write('app.js', `const current = "${'a'.repeat(5000)}";\n`);
-  write('AGENTS.md', 'Document behavior changes\n');
+  write('added.js', 'const added = true;\n');
+  write('AGENTS.md', `Document behavior changes ${'x'.repeat(6000)}\n`);
   write('z.md', 'x'.repeat(620) + '\n');
-  write('tests/a.js', 'x'.repeat(220) + '\n');
-  write('tests/z.js', 'x'.repeat(320) + '\n');
+  write('tests/new.js', 'x'.repeat(320) + '\n');
+  write('tests/append.js', `assert.ok(existing());\n// ${'x'.repeat(220)}\n`);
+  write('tests/modified.js', `assert.ok(current()); // ${'x'.repeat(900)}\n`);
   commit('Change behavior');
   const args = { repo, range: 'HEAD~1..HEAD' };
   const full = extractAuditData(args);
   const expected = structuredClone(full);
+  const added = expected.code_changes.find(change => change.status === 'A');
+  const modified = expected.code_changes.find(change => change.status === 'M');
   const deleted = expected.code_changes.find(change => change.deleted_file);
-  expected.blind_spots.truncated_files = ['removed.js'];
-  expected.blind_spots.large_diff = true;
   const extractAtExpectedSize = () => extractAuditData({ ...args, maxJsonBytes: Buffer.byteLength(JSON.stringify(expected)) });
-  assert.deepEqual(deleted.hunks, [{ header: '@@ -1,10 +0,0 @@', removed: lines.map(line => line.trimEnd()), added: [] }]);
-  assert.equal(deleted.original_commits.length, 4);
-  assert.ok(Object.values(expected.original_commit_details).every(entry => entry.body));
-  deleted.hunks[0].removed = deleted.hunks[0].removed.slice(0, 2);
-  assert.deepEqual(extractAtExpectedSize(), expected);
-  delete deleted.hunks;
-  assert.deepEqual(extractAtExpectedSize(), expected);
-  for (const entry of Object.values(expected.original_commit_details)) delete entry.body;
-  assert.deepEqual(extractAtExpectedSize(), expected);
-  const excerpts = [...expected.other_files, ...expected.test_changes.diff_excerpts];
-  for (const path of ['z.md', 'AGENTS.md', 'tests/z.js', 'tests/a.js']) {
+  const trimExcerpt = path => {
+    const excerpts = [...expected.other_files, ...expected.test_changes.diff_excerpts];
     delete excerpts.find(file => file.path === path).hunks;
     expected.blind_spots.truncated_files.push(path);
     assert.deepEqual(extractAtExpectedSize(), expected);
-  }
+  };
+  assert.deepEqual(deleted.hunks, [{ header: '@@ -1,10 +0,0 @@', removed: lines.map(line => line.trimEnd()), added: [] }]);
+  assert.equal(deleted.original_commits.length, 4);
+  assert.ok(Object.values(expected.original_commit_details).every(entry => entry.body));
+  assert.deepEqual(full.blind_spots.modified_rule_files, ['AGENTS.md']);
+  assert.deepEqual(full.test_changes.tests_deleted_or_modified, ['tests/modified.js']);
+
+  added.hunks = [];
+  expected.blind_spots.truncated_files = ['added.js'];
+  expected.blind_spots.large_diff = true;
+  assert.deepEqual(extractAtExpectedSize(), expected);
+  trimExcerpt('z.md');
+  for (const entry of Object.values(expected.original_commit_details)) delete entry.body;
+  assert.deepEqual(extractAtExpectedSize(), expected);
+  for (const path of ['tests/new.js', 'tests/append.js', 'tests/modified.js']) trimExcerpt(path);
+
+  deleted.hunks[0].removed = deleted.hunks[0].removed.slice(0, 2);
+  expected.blind_spots.truncated_files.push('removed.js');
+  assert.deepEqual(extractAtExpectedSize(), expected);
+  delete deleted.hunks;
+  assert.deepEqual(extractAtExpectedSize(), expected);
   delete deleted.removed_symbols;
   assert.deepEqual(extractAtExpectedSize(), expected);
   deleted.original_commits = deleted.original_commits.slice(0, 2);
   assert.deepEqual(extractAtExpectedSize(), expected);
   assert.deepEqual(deleted.original_commits.map(({ summary }) => summary), ['Add functions 0', 'Add functions 1']);
+  modified.hunks = [];
+  expected.blind_spots.truncated_files.push('app.js');
+  assert.deepEqual(extractAtExpectedSize(), expected);
+  trimExcerpt('AGENTS.md');
+
   const tiny = extractAuditData({ ...args, maxJsonBytes: 1 });
-  assert.deepEqual(tiny.blind_spots.truncated_files, [...expected.blind_spots.truncated_files, 'app.js']);
-  assert.equal(tiny.blind_spots.budget_exceeded, true);
-  assert.deepEqual(tiny.code_changes, [{ path: 'app.js', status: 'M', hunks: [] }, deleted]);
+  expected.blind_spots.budget_exceeded = true;
+  assert.deepEqual(tiny, expected);
 });

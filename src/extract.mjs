@@ -247,7 +247,7 @@ function fitToBudget(data, maxBytes) {
     }
   };
 
-  const trimHunks = (changes, keepEmptyHunks, include = () => true) => {
+  const trimHunks = (changes, keepEmptyHunks, include) => {
     if (bytes <= maxBytes) return;
     const entries = changes
       .map((change, index) => ({ change, index, size: jsonBytes(change.hunks ?? []) }))
@@ -264,7 +264,10 @@ function fitToBudget(data, maxBytes) {
     }
   };
 
-  trimHunks(data.code_changes, false, change => change.deleted_file);
+  const ruleFiles = new Set(blind.modified_rule_files);
+  const isRuleFile = file => ruleFiles.has(file.path) || (file.old_path !== undefined && ruleFiles.has(file.old_path));
+  trimHunks(data.code_changes, true, change => change.status === 'A');
+  trimHunks(data.other_files, false, file => !isRuleFile(file));
 
   const bodies = [
     ...Object.values(data.original_commit_details).map(entry => ({ entry, key: 'body' })),
@@ -278,8 +281,10 @@ function fitToBudget(data, maxBytes) {
     bytes -= size;
   }
 
-  trimHunks(data.other_files, false);
-  trimHunks(data.test_changes.diff_excerpts, false);
+  const modifiedTests = new Set(data.test_changes.tests_deleted_or_modified);
+  trimHunks(data.test_changes.diff_excerpts, false, file => !modifiedTests.has(file.path));
+  trimHunks(data.test_changes.diff_excerpts, false, file => modifiedTests.has(file.path));
+  trimHunks(data.code_changes, false, change => change.deleted_file);
   if (bytes > maxBytes) {
     const deleted = data.code_changes.filter(change => change.deleted_file);
     for (const [key, keep] of [['removed_symbols', 0], ['original_commits', 2]]) {
@@ -295,8 +300,9 @@ function fitToBudget(data, maxBytes) {
         bytes += jsonBytes(change) - previousBytes;
       }
     }
-    trimHunks(data.code_changes, true, change => !change.deleted_file);
   }
+  trimHunks(data.code_changes, true, change => !change.deleted_file && change.status !== 'A');
+  trimHunks(data.other_files, false, isRuleFile);
   blind.truncated_files = [...truncated];
   if (jsonBytes(data) > maxBytes) blind.budget_exceeded = true;
 }
@@ -309,7 +315,7 @@ function fileExcerpt(file, diff, stats, blamed) {
 }
 
 export function extractAuditData({
-  repo, range, claim, prTitle, prBody, rulesFile, maxJsonBytes = 45000, resolveIssues = false,
+  repo, range, claim, prTitle, prBody, rulesFile, maxJsonBytes = 150000, resolveIssues = false,
 }) {
   if (!Number.isSafeInteger(maxJsonBytes) || maxJsonBytes < 1) throw new Error('maxJsonBytes must be a positive integer');
 

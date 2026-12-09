@@ -47,6 +47,7 @@ test('CLI prints help without consulting a repository and reports invalid input'
   assert.match(help.stdout, /Use base\.\.\.head \(three dots\) when comparing a PR/);
   assert.match(help.stdout, /--gh-pr <number>/);
   assert.match(help.stdout, /--resolve-issues/);
+  assert.match(help.stdout, /--max-json-bytes <n>        JSON budget \(default: 150000\)/);
   for (const [args, message] of [
     [['--runner', 'invalid'], /unknown runner/],
     [['--provider', 'invalid'], /unknown provider/],
@@ -503,11 +504,19 @@ test('--resolve-issues prefers code references, deduplicates numbers and continu
   assert.match(prompt.stdout, /resolved_issues は元コミットが参照していた過去の Issue\/PR の背景として参照/);
 
   const expected = structuredClone(data);
-  for (const entry of Object.values(expected.original_commit_details)) delete entry.body;
+  delete expected.other_files[0].hunks;
+  expected.blind_spots.truncated_files = ['README.md'];
+  expected.blind_spots.large_diff = true;
+  const assertAtExpectedSize = () => {
+    const budget = String(Buffer.byteLength(JSON.stringify(expected)));
+    const clipped = run([...args, '--resolve-issues', '--max-json-bytes', budget], options);
+    assert.equal(clipped.status, 0, clipped.stderr);
+    assert.deepEqual(JSON.parse(clipped.stdout), expected);
+  };
   for (const issue of expected.resolved_issues) delete issue.body_excerpt;
-  const clipped = run([...args, '--resolve-issues', '--max-json-bytes', String(Buffer.byteLength(JSON.stringify(expected)))], options);
-  assert.equal(clipped.status, 0, clipped.stderr);
-  assert.deepEqual(JSON.parse(clipped.stdout), expected);
+  assertAtExpectedSize();
+  for (const entry of Object.values(expected.original_commit_details)) delete entry.body;
+  assertAtExpectedSize();
 
   const audit = run(['--runner', 'claude', '--resolve-issues'], options);
   assert.equal(audit.status, 0, audit.stderr);
