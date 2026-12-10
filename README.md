@@ -134,6 +134,20 @@ ANTHROPIC_API_KEY=... intent-audit --repo /path/to/repo main...HEAD --runner api
 
 対象リポジトリのルートに `.intent-audit.md` を置いておくと、監査の判断基準として自動参照されます。PR 内での改ざんを防ぐため比較元コミットから読み込み、差分内で `.intent-audit.md` / `AGENTS.md` / `CLAUDE.md` が変更された場合は決定論メモで警告します。
 
+## Agent Skill として使う
+
+Claude Code や Codex などのコーディングエージェント上で使う場合は、CLI を使わずエージェント自身に `git diff` / `git blame` と周辺コード確認を行わせる Agent Skill（[`skills/intent-audit/SKILL.md`](skills/intent-audit/SKILL.md)）もこのリポジトリに収録しています。
+
+```bash
+# skills CLI で導入（Node.js 22.20 以上が必要）
+npx skills add deltana-jp/intent-audit
+```
+
+外部コマンドを使わずに導入したい場合は、このリポジトリの `skills/intent-audit/` をエージェントのスキルディレクトリ（例: `~/.agents/skills/intent-audit`）へそのまま配置してください。
+
+- **CLI**: CI（GitHub Actions）や 1 ショットで手早く確認したいとき（約 30 秒・差分の内側を高速監査）
+- **Agent Skill**: 手元の実装・PR 作成前に、差分の外の呼び出し元・既存テスト・副作用まで深く裏取りしたいとき（約 40 秒〜1 分半）
+
 ## テスト
 
 ```bash
