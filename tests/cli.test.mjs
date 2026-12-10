@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import {
   accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
@@ -7,8 +7,12 @@ import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
 const cli = fileURLToPath(new URL('../bin/intent-audit.mjs', import.meta.url));
+const execFileAsync = promisify(execFile);
+// Linux のパイプの既定の容量
+const PIPE_CAPACITY = 64 * 1024;
 
 function gitAt(repo, ...args) {
   return execFileSync('git', args, {
@@ -38,6 +42,18 @@ function run(args, options = {}, nodeArgs = []) {
   });
   if (result.error) throw result.error;
   return result;
+}
+
+/**
+ * 2>&1 で stdout と stderr を同じパイプにつないで CLI を実行し、読み手が受け取った出力と CLI の終了コードを返す。
+ * 読み手は1秒待ってから読み始める。prefill バイトを先にパイプへ書いておくと、短い出力も満杯のパイプに書くことになる。
+ */
+async function runThroughSlowPipe(args, cwd, prefill = 0) {
+  const script = 'prefill=$1; shift; { head -c "$prefill" /dev/zero; "$@" 2>&1; printf "\\nexit %s\\n" "$?"; }'
+    + ' | { sleep 1; cat; }';
+  const { stdout } = await execFileAsync('sh', ['-c', script, 'sh', String(prefill), process.execPath, cli, ...args], { cwd });
+  const [, output, status] = stdout.match(/^([\s\S]*)\nexit (\d+)\n$/);
+  return { status: Number(status), output: output.slice(prefill) };
 }
 
 test('CLI prints help without consulting a repository and reports invalid input', () => {
@@ -119,6 +135,28 @@ test('CLI reads claims and rules, writes JSON, and produces the fixed Japanese p
   assert.equal(embedded.range, 'HEAD~1..HEAD');
   assert.equal(embedded.code_changes[0].hunks[0].original_commits[0].summary, 'Save old value');
   assert.equal(run(['HEAD', '--runner', 'json'], { cwd: repo }).status, 1);
+});
+
+test('CLI writes the whole result, help and errors when stdout and stderr share a slow pipe', async t => {
+  const repo = setup(t);
+  const lines = Array.from({ length: 3000 }, (_, index) => `export const value${index} = ${index};\n`);
+  writeFileSync(join(repo, 'app.js'), lines.join(''));
+  gitAt(repo, 'commit', '-am', 'Add many values');
+  const json = run(['--runner', 'json'], { cwd: repo });
+  assert.equal(json.status, 0, json.stderr);
+  assert.ok(Buffer.byteLength(json.stdout) > PIPE_CAPACITY);
+  const help = run(['--help']);
+  const invalid = run(['--runner', 'invalid']);
+  // 結果はパイプの容量を超える。ヘルプとエラー文は、先に満杯にしておいたパイプへ書かせる。
+  const piped = await Promise.all([
+    runThroughSlowPipe(['--runner', 'json'], repo),
+    runThroughSlowPipe(['--help'], repo, PIPE_CAPACITY),
+    runThroughSlowPipe(['--runner', 'invalid'], repo, PIPE_CAPACITY),
+  ]);
+  assert.deepEqual(piped.map(({ status }) => status), [0, 0, 1]);
+  assert.equal(piped[0].output, json.stdout);
+  assert.equal(piped[1].output, help.stdout);
+  assert.equal(piped[2].output, invalid.stderr);
 });
 
 test('CLI uses GitHub PR metadata and a three-dot range unless explicitly overridden', t => {

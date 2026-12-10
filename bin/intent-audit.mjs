@@ -34,6 +34,8 @@ const outputRunners = ['json', 'prompt'];
 const LISTED_TRUNCATED_FILES = 5;
 // 待ち時間の環境変数に指定できる最大値（Node.js のタイマーが扱える上限）
 const MAX_TIMEOUT_MS = 2_147_483_647;
+// 満杯のパイプが空くのを待つ間隔（ミリ秒）
+const WRITE_RETRY_MS = 10;
 
 function assertPositiveInteger(value, flag) {
   if (value !== undefined && (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < 1)) {
@@ -166,20 +168,39 @@ function appendAuditNotes(result, data) {
   return `${result.trimEnd()}\n\n---\n[intent-audit 決定論メモ]\n${notes.join('\n')}\n`;
 }
 
+/**
+ * fd に text をすべて書く。Node.js は process.stderr を作るときにパイプをブロックしないモードにし
+ * （node:util の読み込みでも作られる）、2>&1 では stdout も同じ設定を共有する。そのため読み手が遅いと
+ * パイプが満杯になって EAGAIN が返るので、少し待ってから続きを書く。
+ */
+function writeAll(fd, text) {
+  const bytes = Buffer.from(text);
+  let written = 0;
+  while (written < bytes.length) {
+    try {
+      written += writeSync(fd, bytes, written);
+    } catch (error) {
+      if (error.code !== 'EAGAIN') throw error;
+      // 同期的に眠る（だれも通知しないので、WRITE_RETRY_MS で必ずタイムアウトする）。
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, WRITE_RETRY_MS);
+    }
+  }
+}
+
 /** --out があればファイルへ、なければ stdout へ書く。端末に出すときは末尾の改行を補う。 */
 function writeResult(result, out) {
   if (out !== undefined) {
     writeFileSync(out, result);
     return;
   }
-  writeFileSync(1, result);
-  if (process.stdout.isTTY && !result.endsWith('\n')) writeSync(1, '\n');
+  writeAll(1, result);
+  if (process.stdout.isTTY && !result.endsWith('\n')) writeAll(1, '\n');
 }
 
 async function main() {
   const values = parseOptions();
   if (values.help) {
-    writeSync(1, help);
+    writeAll(1, help);
     return;
   }
   const data = extractAuditData(auditTarget(values));
@@ -189,6 +210,6 @@ async function main() {
 try {
   await main();
 } catch (error) {
-  writeSync(2, `intent-audit: ${error.message.split('\n')[0]}\n`);
+  writeAll(2, `intent-audit: ${error.message.split('\n')[0]}\n`);
   process.exitCode = 1;
 }
