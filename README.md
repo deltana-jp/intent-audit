@@ -1,10 +1,64 @@
 # intent-audit
 
-Git の差分と `git blame`（元コミットの意図・Issue 参照）を決定論的に抽出し、**「開発者や AI の自己申告」と「実際の変更・削除・契約変化」のズレ**だけを監査する CLI です（Node.js 20+・外部依存ゼロ）。
+Git の差分と `git blame`（元コミットの意図・Issue 参照）をもとに、**「開発者や AI の自己申告」と「実際の変更・削除・契約変化」のズレ**だけを監査します。
 
 コードスタイルやリファクタ提案は行わず、判断が必要な点（変化・影響・質問・根拠）と確認できていない点だけを返します。
 
-## 最短で試す（API キー不要）
+Agent Skill と CLI の 2 つの形で使えます。
+
+| | Agent Skill | CLI |
+| :--- | :--- | :--- |
+| 調べ方 | エージェント自身が `git diff` / `git blame` を実行し、差分の外の呼び出し元・既存テスト・副作用まで裏取りする | プログラムが差分・削除・テスト改変・契約変化・blame を決定論的に抽出し、LLM にはその JSON を渡して判定させる |
+| 向く場面 | コーディングエージェント上での開発（push や PR の前など） | CI（GitHub Actions など）や、再現性・速度を重視した 1 ショット監査 |
+| 時間の目安 | 約 40 秒〜1 分半 | 約 30 秒 |
+
+## 出力例
+
+このリポジトリ自身のコミットを CLI で監査した実際の出力から、1 件を抜粋しています。スキルも同じ形式で返します。
+
+```bash
+npx github:deltana-jp/intent-audit bfaf425..bea761b --claim "プロンプト簡潔化と --gh-pr 追加"
+```
+
+---
+
+### 判断が必要な点
+
+**2. 根拠不足のときに「断定不可」と明記させる規律と、当時の意図を示す要求を削除した**
+- 変化: 説明済みの変更（プロンプト簡潔化）だが、v0.1 の監査基準を変えている。「根拠が足りない場合は『JSON からは断定不可』と明記」と「original_commits から当時の意図を明記」の2つを削除した。さらに「断定できない」という定型文を書かないよう指示している。
+- 影響: 根拠の薄い指摘が断定調で出力されやすくなる。元コミットの意図との衝突も、SHA と要約1行だけでは読み取りにくくなる。テストでも `JSON からは断定不可` のアサーションを削除している。
+- 質問: 定型文の禁止と、個別の指摘で不確実性を示すことは区別する意図でしたか。不確実な指摘をどう表現させる想定か教えてください。
+- 根拠: `src/prompt.mjs` の `@@ -5`、`@@ -14`、`tests/cli.test.mjs` の `@@ -81,3 +88,9`
+- bfaf425 で導入された文言を置き換えている。当時の理由を示す本文は JSON にない。
+
+### 確認できていない点
+- `--gh-pr` のテストは stub の `gh` だけを使っている。実際の `gh` の出力（`body` が空、フォーク PR で head が手元にない、など）での挙動は未検証。
+- 既存テストの改変は大半が追記と期待値の更新だが、プロンプト文言に対するアサーション（上記2）は削除されている。
+
+---
+
+## Agent Skill として使う
+
+[`skills/intent-audit/SKILL.md`](skills/intent-audit/SKILL.md) を、Claude Code や Codex などのコーディングエージェントのスキルとして導入します。
+
+```bash
+# skills CLI で導入（Node.js 22.20 以上が必要）
+npx skills add deltana-jp/intent-audit
+```
+
+外部コマンドを使わずに導入したい場合は、このリポジトリの `skills/intent-audit/` をエージェントのスキルディレクトリ（例: `~/.agents/skills/intent-audit`）へそのまま配置してください。
+
+導入後はエージェントに「intent-audit で監査して」と頼みます。比較範囲・PR 番号・補足説明を添えることもできます。
+
+## CLI として使う
+
+CLI は Node.js 20 以上の標準モジュールだけで書かれています（外部依存ゼロ）。LLM に差分をそのまま渡さず、前段の抽出をコードで決定論的に行うのが特徴です。
+
+- 削除ファイル・テスト改変・契約変化・`git blame`・ルール変更を先に機械的に抽出するため、材料集めを LLM 任せにせず抜け漏れを防げます。
+- 同じ比較範囲なら毎回同じ JSON が作られるため、監査の前提を再現・検証できます。`--runner json` で「LLM に何を見せたか」をそのまま確認できます。
+- `--runner api` では LLM にファイル探索やコマンド実行をさせず、抽出した JSON だけを読ませるため、CI でも安全に実行できます。時間やサイズ上限（`--max-json-bytes`）も制御できます。
+
+### 手元で試す
 
 ログイン済みの `claude` CLI または `codex` CLI があれば、API キーなしですぐ実行できます。監査したいリポジトリ内で実行してください。
 
@@ -19,53 +73,29 @@ npx github:deltana-jp/intent-audit main...HEAD
 npx github:deltana-jp/intent-audit --gh-pr <PR番号>
 ```
 
-`codex` CLI を使う場合は `--runner codex` を付けます。npm 12 以降で `EALLOWGIT` エラーが出る場合は `npx --allow-git=all github:deltana-jp/intent-audit` を使うか、`git clone` して `node /path/to/intent-audit/bin/intent-audit.mjs` で実行してください。
+`codex` CLI を使う場合は `--runner codex` を付けます。`npx` を使わずに実行したい場合（または npm 12 以降で `EALLOWGIT` エラーが出る場合）は、`git clone` して `node /path/to/intent-audit/bin/intent-audit.mjs` を直接実行するか、`npx --allow-git=all github:deltana-jp/intent-audit` を使ってください。
 
 > [!NOTE]
 > `claude` / `codex` / `api` ランナーを実行すると、差分の抜粋（削除ファイルの本文を含む）・コミット本文・PR 情報・ルール・リポジトリパスを含む監査用プロンプトが、選択した LLM サービスへ渡ります。送信前に内容を確認したい場合は、LLM を呼ばない `--runner prompt`（または `--runner json`）を使ってください。
 
-## 出力例
+### CI / Direct API で実行する
 
-このリポジトリ自身のコミットを監査した実際の出力です。
+GitHub Actions など API キーで直接実行する場合は `--runner api` を使います（未指定時は `ANTHROPIC_API_KEY` → `OPENAI_API_KEY` → `GEMINI_API_KEY` の順で自動判定）。
 
 ```bash
-npx github:deltana-jp/intent-audit bfaf425..bea761b --claim "プロンプト簡潔化と --gh-pr 追加"
+ANTHROPIC_API_KEY=... npx github:deltana-jp/intent-audit main...HEAD --runner api
 ```
 
----
-
-### 判断が必要な点
-
-**1. 既存テスト改変の検出条件が、「strict」という説明に反して狭くなっている**
-- **変化（説明に反する変化）**: 以前は、既存テストに変更があれば `tests_deleted_or_modified` に記録していました。今回から、削除、テスト以外への移動、バイナリ、削除行あり、特定の無効化記法の追加のいずれかに限られます。追記だけの変更と単純なリネームは記録されません。
-- **影響**: 検出対象の記法は `@Ignore`、`@Disabled`、`.skip(`、`xit(`、`xtest(`、`xdescribe(` だけです。`.only(`、`.todo(`、`{ skip: true }`、早期 `return` などを追記だけで加えた場合、以前は記録された弱体化が漏れます。
-- **質問**: 追記だけの変更を記録対象から外したのは、誤検知を減らすための意図的な緩和ですか？ `.only(` や `{ skip: true }` の追加による弱体化を見逃すことは許容しますか？
-- **根拠**: `src/extract.mjs` `@@ -291 +308,4 @@`、コミット件名の「strict test-disable check」。元コミット `bfaf425`「feat: implement intent-audit v0.1 CLI with deterministic diff/blame extraction」
-
-**2. プロンプトから、根拠不足と当時の意図を明記する義務がなくなった**
-- **変化（未説明の影響が大きい変化）**: 根拠不足なら「JSON からは断定不可」と明記する指示と、`original_commits` から読み取れる当時の意図を明記する指示が削除されました。SHA と要約は、指摘に関係する場合に1行添えるだけです。推測の禁止は残っています。
-- **影響**: 説明は「簡潔化」ですが、出力の長さだけでなく監査内容も変わります。「問題なし」と「根拠不足で判断できない」を読み手が区別しにくくなり、過去の意図との衝突も説明されにくくなります。
-- **質問**: 「断定不可」の明記と当時の意図の説明は、廃止してよい要件ですか？ 根拠不足で判断できない重要な論点は、今後どこに出力する想定ですか？
-- **根拠**: `src/prompt.mjs` `@@ -5 +5 @@`、`@@ -14 +15 @@`。`tests/cli.test.mjs` `@@ -81,3 +88,9 @@` では `/JSON からは断定不可/` の検証も削除。元コミット `bfaf425`（同上）
-
-### 確認できていない点
-- **無効化記法の検出**: `@Ignore` や `.skip(` などを追記だけで加え、記録されることを確かめるテストは差分にありません。追加されたのは、通常の追記、空テストの削除、単純なリネームのケースです。
-- **既存テストの改変**: `tests/cli.test.mjs` と `tests/extract.test.mjs` の期待値は新仕様に合わせて変更されています。テストが通っても、旧仕様が維持されている証拠にはなりません。
-- **実際の GitHub CLI との連携**: `--gh-pr` のテストは `gh` のスタブを使っており、実際の応答や認証エラーの挙動は確認できません。base/head の ID が欠落・不正な場合のテストも差分にありません。
-- **プロンプトの効果**: テストは指示文の文言だけを検証しています。実際の出力が25〜40行に収まるか、重要な指摘が減らないかは確認できません。
-
----
-
-## 動作要件
+### 動作要件
 
 - Node.js 20 以上、`git`
 - ローカル実行（API キー不要）: `claude` CLI（既定）または `codex` CLI
 - GitHub PR / Issue 連携を使う場合: `gh` CLI（認証済み）
 - `--runner api` を使う場合: `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GEMINI_API_KEY` のいずれか
 
-## その他の使い方
+### その他の使い方
 
-以降の例は、次の alias を設定した前提です。
+以降の例は次の alias を設定した前提です。
 
 ```bash
 alias intent-audit='npx github:deltana-jp/intent-audit'
@@ -85,7 +115,7 @@ intent-audit v1.0.0..HEAD --claim "v1.1.0 リリース"
 intent-audit --gh-pr <PR番号> --resolve-issues
 ```
 
-## ランナーの切り替え
+### ランナーの切り替え
 
 ```bash
 # Claude CLI（既定・API キー不要・PdM/意思決定目線に強い）
@@ -104,7 +134,7 @@ intent-audit --repo /path/to/repo --gh-pr <PR番号> --runner prompt
 ANTHROPIC_API_KEY=... intent-audit --repo /path/to/repo main...HEAD --runner api --model claude-sonnet-5-5
 ```
 
-## 主なオプション
+### 主なオプション
 
 全一覧は `--help` を参照してください。
 
@@ -130,23 +160,9 @@ ANTHROPIC_API_KEY=... intent-audit --repo /path/to/repo main...HEAD --runner api
 | `INTENT_AUDIT_TIMEOUT_MS` | LLM の応答（`claude` / `codex` / `api`。既定: 180000。`api` は 300000 まで） |
 | `INTENT_AUDIT_GH_TIMEOUT_MS` | `gh` の呼び出し1回（既定: 10000） |
 
-## プロジェクト固有ルールの置き方（任意）
+## プロジェクト固有ルールの置き方
 
-対象リポジトリのルートに `.intent-audit.md` を置いておくと、監査の判断基準として自動参照されます。PR 内での改ざんを防ぐため比較元コミットから読み込み、差分内で `.intent-audit.md` / `AGENTS.md` / `CLAUDE.md` が変更された場合は決定論メモで警告します。
-
-## Agent Skill として使う
-
-Claude Code や Codex などのコーディングエージェント上で使う場合は、CLI を使わずエージェント自身に `git diff` / `git blame` と周辺コード確認を行わせる Agent Skill（[`skills/intent-audit/SKILL.md`](skills/intent-audit/SKILL.md)）もこのリポジトリに収録しています。
-
-```bash
-# skills CLI で導入（Node.js 22.20 以上が必要）
-npx skills add deltana-jp/intent-audit
-```
-
-外部コマンドを使わずに導入したい場合は、このリポジトリの `skills/intent-audit/` をエージェントのスキルディレクトリ（例: `~/.agents/skills/intent-audit`）へそのまま配置してください。
-
-- **CLI**: CI（GitHub Actions）や 1 ショットで手早く確認したいとき（約 30 秒・差分の内側を高速監査）
-- **Agent Skill**: 手元の実装・PR 作成前に、差分の外の呼び出し元・既存テスト・副作用まで深く裏取りしたいとき（約 40 秒〜1 分半）
+この設定は任意です。対象リポジトリのルートに `.intent-audit.md` を置いておくと、スキルと CLI のどちらでも監査の判断基準として自動参照されます。PR 内での改ざんを防ぐため比較元コミットから読み込み、差分内で `.intent-audit.md` / `AGENTS.md` / `CLAUDE.md` が変更された場合はそのことを報告します。
 
 ## テスト
 
